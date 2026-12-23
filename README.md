@@ -3,6 +3,8 @@
 
 A scrolling window manager for macOS. Your windows sit side by side on one long strip, and you swipe along it with three fingers. Swipe up or down to change workspace.
 
+![Swiping along the strip, down to the next workspace and out to the overview](docs/gliding.gif)
+
 Four fingers up opens the overview, where you can drag windows into a new order, stack them, or move them to another workspace. There's also a drop-down terminal.
 
 Animations run at 120 Hz. They move pictures of your windows, so a slow app doesn't hold them up. The app is 5 MB, and at rest it uses about 25 MB of memory and almost no CPU.
