@@ -5,13 +5,15 @@ import AppKit
 final class MenuBarItem: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var actions: [() -> Void] = []
+    private var updateEntry: NSMenuItem?
 
     var isVisible: Bool {
         get { item.isVisible }
         set { item.isVisible = newValue }
     }
 
-    init(overview: @escaping () -> Void, terminal: @escaping () -> Void, settings: @escaping () -> Void, tour: @escaping () -> Void) {
+    init(overview: @escaping () -> Void, terminal: @escaping () -> Void, settings: @escaping () -> Void, tour: @escaping () -> Void,
+         update: @escaping () -> Void) {
         super.init()
         item.button?.image = MenuBarItem.icon
         item.button?.setAccessibilityLabel("Tissue Manager")
@@ -21,18 +23,29 @@ final class MenuBarItem: NSObject {
         menu.addItem(.separator())
         add("Settings…", "gearshape", key: ",", to: menu, settings)
         add("Show Tour", "hand.wave", to: menu, tour)
+        updateEntry = add("Check for Updates…", "arrow.down.circle", to: menu, update)
         menu.addItem(.separator())
         add("Quit Tissue Manager", "power", key: "q", to: menu) { NSApp.terminate(nil) }
         item.menu = menu
     }
 
-    private func add(_ title: String, _ symbol: String, key: String = "", to menu: NSMenu, _ action: @escaping () -> Void) {
+    func show(_ state: Updater.State) {
+        switch state {
+        case let .available(release): updateEntry?.title = "Update to \(release.version)…"
+        case .installing: updateEntry?.title = "Updating…"
+        default: updateEntry?.title = "Check for Updates…"
+        }
+    }
+
+    @discardableResult
+    private func add(_ title: String, _ symbol: String, key: String = "", to menu: NSMenu, _ action: @escaping () -> Void) -> NSMenuItem {
         let entry = NSMenuItem(title: title, action: #selector(run(_:)), keyEquivalent: key)
         entry.target = self
         entry.tag = actions.count
         entry.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         actions.append(action)
         menu.addItem(entry)
+        return entry
     }
 
     @objc private func run(_ sender: NSMenuItem) { actions[sender.tag]() }

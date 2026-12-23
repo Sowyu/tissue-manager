@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 /// The settings window. It floats above the stage, so it stays put while your windows change behind it.
 @MainActor
 final class SettingsWindow: NSWindow {
-    init(prefs: Preferences, actions: SettingsActions) {
+    init(prefs: Preferences, updater: Updater, actions: SettingsActions) {
         super.init(contentRect: CGRect(x: 0, y: 0, width: 740, height: 620), styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
                    backing: .buffered, defer: false)
         title = "Settings"
@@ -16,7 +16,7 @@ final class SettingsWindow: NSWindow {
         appearance = NSAppearance(named: .darkAqua)
         backgroundColor = NSColor(white: 0.025, alpha: 1)
         contentMinSize = CGSize(width: 660, height: 460)
-        contentView = NSHostingView(rootView: SettingsView(prefs: prefs, actions: actions))
+        contentView = NSHostingView(rootView: SettingsView(prefs: prefs, updater: updater, actions: actions))
         center()
     }
 }
@@ -54,7 +54,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     /// What the search field finds on each page.
     private var words: String {
         switch self {
-        case .general: "animate windows glide time speed motion open at login menu bar icon reset quit"
+        case .general: "animate windows glide time speed motion open at login menu bar icon updates version reset quit"
         case .shortcuts: "keys hotkeys keyboard hyper " + (Command.views + Command.windows + Command.workspaces(9)).map(\.title).joined(separator: " ")
         case .layout: "gap spacing room at the top width columns new windows cycle workspaces number wrap first last"
         case .border: "colour color gradient width focused ring"
@@ -72,6 +72,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 
 private struct SettingsView: View {
     @Bindable var prefs: Preferences
+    let updater: Updater
     let actions: SettingsActions
     @State private var page = SettingsPage.general
     @State private var search = ""
@@ -94,7 +95,7 @@ private struct SettingsView: View {
 
     @ViewBuilder private var content: some View {
         switch page {
-        case .general: GeneralPage(settings: $prefs.settings, quit: actions.quit)
+        case .general: GeneralPage(settings: $prefs.settings, updater: updater, quit: actions.quit)
         case .shortcuts: ShortcutsPage(prefs: prefs)
         case .layout: LayoutPage(settings: $prefs.settings, applyWidth: actions.applyWidth)
         case .border: BorderPage(settings: $prefs.settings)
@@ -174,6 +175,7 @@ private struct Sidebar: View {
 
 private struct GeneralPage: View {
     @Binding var settings: Settings
+    let updater: Updater
     let quit: () -> Void
     @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
     @State private var confirmsReset = false
@@ -188,12 +190,33 @@ private struct GeneralPage: View {
             SwitchRow(title: "Open at login", isOn: $opensAtLogin).onChange(of: opensAtLogin) { setLogin() }
             SwitchRow(title: "Menu bar icon", text: "When it's hidden, open Tissue Manager again to get to these settings.", isOn: $settings.showsMenuBarIcon)
         }
+        SettingsCard(title: "Updates") {
+            Row(title: "Version \(Updater.version)", text: updateText) {
+                switch updater.state {
+                case .checking, .installing: ProgressView().controlSize(.small)
+                case let .available(release): Button("Update") { Task { await updater.install(release) } }
+                default: Button("Check Now") { Task { await updater.check() } }
+                }
+            }
+            SwitchRow(title: "Check automatically", text: "Once a day, on GitHub.", isOn: $settings.checksForUpdates)
+        }
         SettingsCard(title: "Reset") {
             Row(title: "Reset all settings", text: "Shortcuts and app rules too. Your windows stay where they are.") { Button("Reset…") { confirmsReset = true } }
             Row(title: "Quit Tissue Manager", text: "Every window comes back on screen.") { Button("Quit", action: quit) }
         }
         .confirmationDialog("Reset all settings?", isPresented: $confirmsReset) {
             Button("Reset", role: .destructive) { settings = Settings() }
+        }
+    }
+
+    private var updateText: String? {
+        switch updater.state {
+        case .idle: nil
+        case .checking: "Checking…"
+        case .upToDate: "This is the latest version."
+        case let .available(release): "Version \(release.version) is out."
+        case let .installing(release): "Installing \(release.version). It reopens by itself."
+        case let .failed(why): why
         }
     }
 

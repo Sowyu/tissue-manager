@@ -4,6 +4,7 @@ import AppKit
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let manager = Manager()
     private let prefs = Preferences()
+    private let updater = Updater()
     private var menuBarItem: MenuBarItem?
     private var settingsWindow: SettingsWindow?
     private lazy var bar = BarLink(manager)
@@ -18,6 +19,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         source.resume()
         terminate = source
 
+        guard Trial.isOn || Placement.settle() else { return }
         begin(World.load())
     }
 
@@ -25,8 +27,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         addMenuBarItem()
         if !Trial.isOn, !Tour.isFinished || !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess() { showTour() }
         if !CGPreflightScreenCaptureAccess() { pollScreenRecording() }
-        waitUntil({ AXIsProcessTrusted() }) { [self] in
-            tourWindow?.tour.canMove = true
+        waitUntil({ AXIsProcessTrusted() }) { [self] in tourWindow?.tour.canMove = true }
+        // Nobody's windows should start moving while they're still in System Settings.
+        waitUntil({ [self] in AXIsProcessTrusted() && (tourWindow.map { $0.tour.page.rawValue > Tour.Page.permissions.rawValue } ?? true) }) { [self] in
             manager.onChange = { [weak self] in self?.bar.update() }
             manager.onTrick = { [weak self] in self?.tourWindow?.tour.learn($0) }
             prefs.onChange = { [weak self] in self?.settingsChanged(from: $0) }
@@ -42,30 +45,79 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func addMenuBarItem() {
         let item = MenuBarItem(overview: { [weak self] in self?.manager.perform(.overview) }, terminal: { [weak self] in self?.manager.perform(.terminal) },
-                               settings: { [weak self] in self?.showSettings() }, tour: { [weak self] in self?.showTour() })
+                               settings: { [weak self] in self?.showSettings() }, tour: { [weak self] in self?.showTour() },
+                               update: { [weak self] in self?.checkForUpdates() })
         item.isVisible = prefs.settings.showsMenuBarIcon
         menuBarItem = item
-        NSApp.mainMenu = App.mainMenu
+        NSApp.mainMenu = mainMenu
+        updater.onChange = { [weak self] in self.map { $0.menuBarItem?.show($0.updater.state) } }
+        if !Trial.isOn { updater.setAutomatic(prefs.settings.checksForUpdates) }
     }
 
-    /// Never shown, but without it Command-W and the editing keys do nothing in our windows.
-    private static var mainMenu: NSMenu {
-        let edit = NSMenu(title: "Edit")
+    /// Shown while one of our windows is open.
+    private var mainMenu: NSMenu {
+        let own = NSMenu(), edit = NSMenu(title: "Edit"), window = NSMenu(title: "Window")
+        own.addItem(withTitle: "About Tissue Manager", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        own.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "").target = self
+        own.addItem(.separator())
+        own.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        own.addItem(.separator())
+        own.addItem(withTitle: "Quit Tissue Manager", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         for (title, action, key) in [("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"), ("Paste", #selector(NSText.paste(_:)), "v"),
-                                     ("Select All", #selector(NSText.selectAll(_:)), "a"), ("Close", #selector(NSWindow.performClose(_:)), "w")] {
+                                     ("Select All", #selector(NSText.selectAll(_:)), "a")] {
             edit.addItem(withTitle: title, action: action, keyEquivalent: key)
         }
+        window.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let main = NSMenu()
-        for menu in [NSMenu(), edit] { main.addItem(NSMenuItem()); main.items.last?.submenu = menu }
+        for menu in [own, edit, window] {
+            let item = NSMenuItem()
+            item.submenu = menu
+            main.addItem(item)
+        }
         return main
     }
 
-    private func showSettings() {
+    /// With a window open we're an ordinary app: in the Dock, in Cmd-Tab and in Force Quit, so there is always a way out.
+    private func updatePresence() {
+        let visible = tourWindow != nil || settingsWindow != nil
+        NSApp.setActivationPolicy(visible ? .regular : .accessory)
+        if visible { NSApp.activate() }
+    }
+
+    @objc private func checkForUpdates() {
+        Task {
+            if case .available = updater.state {} else { await updater.check() }
+            switch updater.state {
+            case let .available(release):
+                if ask("Version \(release.version) is out", "You have \(Updater.version). It takes a few seconds, and your windows stay arranged.", yes: "Update", no: "Not Now") {
+                    await updater.install(release)
+                    if case let .failed(why) = updater.state { ask("Couldn't update", why, yes: "OK") }
+                }
+            case .upToDate: ask("You're up to date", "Tissue Manager \(Updater.version) is the latest version.", yes: "OK")
+            case let .failed(why): ask("Couldn't check for updates", why, yes: "OK")
+            default: break
+            }
+        }
+    }
+
+    @discardableResult
+    private func ask(_ title: String, _ text: String, yes: String, no: String? = nil) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: yes)
+        if let no { alert.addButton(withTitle: no) }
+        NSApp.activate()
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    @objc private func showSettings() {
         if settingsWindow == nil {
             let actions = SettingsActions(showTour: { [weak self] in self?.showTour() }, applyWidth: { [weak self] in self?.manager.applyWidthToAll() }, quit: { NSApp.terminate(nil) })
-            let window = SettingsWindow(prefs: prefs, actions: actions)
+            let window = SettingsWindow(prefs: prefs, updater: updater, actions: actions)
             window.delegate = self
             settingsWindow = window
+            updatePresence()
         }
         guard let window = settingsWindow else { return }
         window.makeKeyAndOrderFront(nil)
@@ -75,13 +127,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillClose(_ note: Notification) {
         guard note.object as? NSWindow === settingsWindow else { return }
         settingsWindow = nil
-        manager.returnFocus()
+        updatePresence()
+        if started { manager.returnFocus() }
     }
 
     private func settingsChanged(from old: Settings) {
         let new = prefs.settings
         manager.settingsChanged(from: old)
         menuBarItem?.isVisible = new.showsMenuBarIcon
+        if new.checksForUpdates != old.checksForUpdates { updater.setAutomatic(new.checksForUpdates) }
         if new.shortcuts != old.shortcuts || new.workspaceCount != old.workspaceCount { prefs.taken = Hotkeys.register(new) }
     }
 
@@ -92,9 +146,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Tour.finish()
             self?.tourWindow?.close()
             self?.tourWindow = nil
+            self?.updatePresence()
         }
         if Tour.isFinished { window.tour.page = started ? .welcome : .permissions }
         tourWindow = window
+        updatePresence()
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -112,20 +168,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func heard(_ allowed: Bool) {
-        if allowed { return restart() }
+        if allowed { return relaunch() }
         // Often while the tour is asking for it, rarely once you've moved on.
         DispatchQueue.main.asyncAfter(deadline: .now() + (tourWindow == nil ? 30 : 3)) { self.pollScreenRecording() }
     }
 
     nonisolated static let permissionCheck = "--can-capture"
-
-    private func restart() {
-        let relaunch = Process()
-        relaunch.executableURL = URL(filePath: "/bin/sh")
-        relaunch.arguments = ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.1; done; open \"$0\"", Bundle.main.bundlePath]
-        try? relaunch.run()
-        NSApp.terminate(nil)
-    }
 
     private func waitUntil(_ condition: @escaping () -> Bool, then body: @escaping () -> Void) {
         if condition() { return body() }

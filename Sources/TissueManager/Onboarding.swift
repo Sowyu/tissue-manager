@@ -8,9 +8,18 @@ final class Tour {
     enum Trick: CaseIterable { case columns, workspaces, overview, terminal }
 
     var page: Page {
-        didSet { UserDefaults.standard.set(page.rawValue, forKey: Tour.pageKey) }
+        didSet {
+            UserDefaults.standard.set(page.rawValue, forKey: Tour.pageKey)
+            onPage(page)
+        }
     }
-    var canMove = AXIsProcessTrusted()
+    @ObservationIgnored var onPage: (Page) -> Void = { _ in }
+    /// Opens a list in Privacy & Security, next to the tour.
+    @ObservationIgnored var openSettings: (String) -> Void = { _ in }
+    @ObservationIgnored var onMoveAllowed: () -> Void = {}
+    /// The icon is for dragging into a list, not for dragging the tour.
+    @ObservationIgnored var isOverIcon = false
+    var canMove = AXIsProcessTrusted() { didSet { if canMove, !oldValue { onMoveAllowed() } } }
     var canCapture = CGPreflightScreenCaptureAccess()
     private(set) var learned: Set<Trick> = []
 
@@ -28,22 +37,44 @@ final class Tour {
     }
 }
 
-/// A floating glass card, above the stage so it stays put while you practise.
+/// A glass card. It floats above the stage while you practise, but never above System Settings while you need that.
 @MainActor
-final class TourWindow: NSPanel {
+final class TourWindow: NSWindow {
     let tour = Tour()
 
     init(onClose: @escaping () -> Void) {
-        super.init(contentRect: CGRect(x: 0, y: 0, width: 480, height: 520), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        super.init(contentRect: CGRect(x: 0, y: 0, width: 480, height: 520), styleMask: [.borderless], backing: .buffered, defer: false)
+        title = "Welcome to Tissue Manager"
         isOpaque = false
         backgroundColor = .clear
-        level = .floating
-        isMovableByWindowBackground = true
-        hidesOnDeactivate = false
+        // The system's shadow follows the square window, not the rounded card.
+        hasShadow = false
         isReleasedWhenClosed = false
         collectionBehavior = [.canJoinAllSpaces]
         contentView = NSHostingView(rootView: TourView(tour: tour, close: onClose))
         center()
+        tour.onPage = { [weak self] in self?.level = $0 == .permissions ? .normal : .floating }
+        tour.onPage(tour.page)
+        let duet = SideBySide(self)
+        tour.openSettings = { duet.open($0) }
+        tour.onMoveAllowed = { [weak self] in if self?.tour.page == .permissions { duet.arrange() } }
+    }
+
+    private var grab: CGPoint?
+
+    /// Drags the card from anywhere on it. SwiftUI keeps mouse events to itself, so this happens before it sees them.
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown: grab = tour.isOverIcon ? nil : event.locationInWindow
+        case .leftMouseUp: grab = nil
+        case .leftMouseDragged:
+            if let grab {
+                let mouse = NSEvent.mouseLocation
+                setFrameOrigin(CGPoint(x: mouse.x - grab.x, y: mouse.y - grab.y))
+            }
+        default: break
+        }
+        super.sendEvent(event)
     }
 
     override var canBecomeKey: Bool { true }
@@ -82,6 +113,7 @@ private struct TourView: View {
                 }
             }
             Spacer()
+            Button("Quit") { NSApp.terminate(nil) }.buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(.white.opacity(0.6)).padding(.trailing, 6)
             if tour.page.rawValue > 0 { Button("Back") { go(-1) }.buttonStyle(.glass) }
             Button(title) { tour.page == .done ? close() : go(1) }
                 .buttonStyle(.glassProminent)
@@ -170,18 +202,34 @@ private struct Permissions: View {
     let tour: Tour
 
     var body: some View {
-        VStack(spacing: 24) {
-            Heading(title: "Two permissions", text: "macOS asks you to turn these on yourself. Nothing leaves your Mac.")
+        VStack(spacing: 18) {
+            Heading(title: "Two permissions", text: "Turn on Tissue Manager in each list. Nothing leaves your Mac.")
             VStack(spacing: 10) {
                 row("Accessibility", "Moves and resizes your windows.", granted: tour.canMove) {
+                    // Asking is what puts us in the list.
                     AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+                    tour.openSettings("Privacy_Accessibility")
                 }
                 row("Screen Recording", "Draws the animations and the overview. Tissue Manager restarts by itself once it's on.", granted: tour.canCapture) {
                     CGRequestScreenCaptureAccess()
-                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+                    tour.openSettings("Privacy_ScreenCapture")
                 }
             }
+            if !tour.canMove || !tour.canCapture { help }
         }
+    }
+
+    private var help: some View {
+        HStack(spacing: 14) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 40, height: 40)
+                .onDrag { NSItemProvider(contentsOf: Bundle.main.bundleURL) ?? NSItemProvider() }
+                .onHover { tour.isOverIcon = $0 }
+                .help("Drag into the list")
+            Text("Not in the list? Drag this icon into it. If it's on but still not allowed here, remove it with the minus button and add it again.")
+                .font(.system(size: 12)).foregroundStyle(.white.opacity(0.65)).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
     }
 
     private func row(_ title: String, _ text: String, granted: Bool, allow: @escaping () -> Void) -> some View {

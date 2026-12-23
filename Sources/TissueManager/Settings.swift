@@ -22,6 +22,7 @@ struct Settings: Codable, Equatable {
 
     // General
     var showsMenuBarIcon = true
+    var checksForUpdates = true
     var animates = true
     /// Spring period in seconds. Lower is snappier; there is never any bounce.
     var glide = 0.25

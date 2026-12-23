@@ -15,7 +15,11 @@ You need macOS 26 or later on Apple silicon.
 
 1. Download the disk image from [Releases](../../releases) and drag Tissue Manager to Applications.
 2. Open it. Apple hasn't notarized the app, so macOS blocks it the first time. Go to System Settings, Privacy & Security, scroll down and click **Open Anyway**.
-3. Allow the two permissions the tour asks for. Accessibility lets it move windows. Screen Recording lets it draw the animations, and the pictures never leave memory.
+3. Allow the two permissions the tour asks for. Accessibility lets it move windows. Screen Recording lets it draw the animations, and the pictures never leave memory. No window moves until you press Continue.
+
+It checks for updates once a day. An update only installs if it's signed with the same certificate as the version you have.
+
+To quit, use the menu bar icon, or open the app again and quit from Settings. If you can't get to either, run `killall TissueManager` in Terminal.
 
 macOS has three-finger swipes of its own. The tour tells you if they clash and opens the right settings page.
 
