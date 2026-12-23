@@ -40,7 +40,9 @@ final class Manager {
     var onTrick: (Tour.Trick) -> Void = { _ in }
 
     private(set) var world = World()
-    private(set) var windows: [WindowID: Managed] = [:]
+    private(set) var windows: [WindowID: Managed] = [:] {
+        didSet { if windows.keys != oldValue.keys { SkyLight.watch(Array(windows.keys)) } }
+    }
     private var apps: [pid_t: AppAX] = [:]
     private var stage: Stage
     private let border = Border()
@@ -58,9 +60,13 @@ final class Manager {
     private var placed: [WindowID: CGRect] = [:]
     /// The size it then really took. Terminals round to whole characters, for one.
     private var taken: [WindowID: CGSize] = [:]
-    /// The narrowest it has ever been seen. Its minimum can't be more than that.
-    private var narrowest: [WindowID: CGFloat] = [:]
-    private var retries: [WindowID: Int] = [:]
+    /// The smallest it has ever been seen. Its minimum can't be more than that.
+    private var smallest: [WindowID: CGSize] = [:]
+    /// Windows that aren't where they should be, and how often they've been asked.
+    private var misses: [WindowID: Miss] = [:]
+    private var check: DispatchWorkItem?
+
+    private struct Miss { let want: CGRect; var count = 0; var last = 0.0 }
     private var placing = 0 { didSet { stage.holds = placing > 0 } }
     /// The stage is waiting for its first pictures; whatever happens meanwhile runs right after it goes up.
     private var raising = false
@@ -94,6 +100,7 @@ final class Manager {
         if let saved { world = saved }
         // Apps change; whichever still refuse to be narrow will say so again.
         world.minWidths = [:]
+        world.minHeights = nil
         world.setCount(Config.workspaceCount, area: area)
         suspended = SkyLight.inFullscreenSpace
         SkyLight.startWatching { [weak self] id in self?.moved(id) }
@@ -304,7 +311,7 @@ final class Manager {
     private func forget(_ ids: [WindowID], forNow: Bool = false) {
         let known = ids.filter { windows[$0] != nil }
         guard !known.isEmpty else { return }
-        known.forEach { windows[$0] = nil; placed[$0] = nil; taken[$0] = nil; narrowest[$0] = nil; retries[$0] = nil }
+        known.forEach { windows[$0] = nil; placed[$0] = nil; taken[$0] = nil; smallest[$0] = nil; misses[$0] = nil }
         let area = area
         // From the right, so each one's column number still counts everything to its left.
         let order = known.sorted { (self.world.workspaces.flatMap(\.windows).firstIndex(of: $0) ?? 0) > (self.world.workspaces.flatMap(\.windows).firstIndex(of: $1) ?? 0) }
@@ -420,9 +427,8 @@ final class Manager {
         }
         for (pid, frames) in work {
             placing += 1
-            let asked = Dictionary(uniqueKeysWithValues: frames.map { ($0.id, $0.frame.size) })
             let resized = Set(frames.filter(\.resizes).map(\.id))
-            apps[pid]?.place(frames, sized: { [weak self] sizes in self?.learn(sizes, asked: asked) },
+            apps[pid]?.place(frames, sized: { [weak self] sizes in self?.taken.merge(sizes) { $1 } },
                              finished: { [weak self] in DispatchQueue.main.async { self?.placementFinished(resized) } })
         }
     }
@@ -439,45 +445,72 @@ final class Manager {
                 }
             }
         }
-        if placing == 0 { border.follow() }
+        if placing == 0 {
+            border.follow()
+            checkSoon()
+        }
     }
 
-    /// Looks again at windows that were just resized. One that stays wider than asked has a minimum width, and its
-    /// column gets that much. But apps often resize a moment after they say they have, or miss it when they're busy.
-    private func learn(_ sizes: [WindowID: CGSize], asked: [WindowID: CGSize]) {
-        taken.merge(sizes) { $1 }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            guard let self else { return }
-            var stubborn: [WindowID: CGFloat] = [:]
-            for id in sizes.keys {
-                guard let want = asked[id], self.placed[id]?.size == want, let now = SkyLight.bounds(id) else { continue }
-                self.taken[id] = now.size
-                let narrowest = min(self.narrowest[id] ?? now.width, now.width)
-                self.narrowest[id] = narrowest
-                // Rounding to whole characters explains a little missing, not more.
-                let fits = now.width <= want.width + 1 && now.width > want.width - 40
-                if fits {
-                    self.retries[id] = nil
-                } else if now.width > want.width, now.width <= narrowest + 1 {
-                    stubborn[id] = now.width
-                } else if self.retries[id, default: 0] < 4 {
-                    // It missed the request: too wide, though it has been narrower before, or it never grew.
-                    self.retries[id, default: 0] += 1
-                    self.placed[id] = nil
-                }
+    /// Compares the real windows with the layout, a moment after anything moved. Apps resize late, miss a request while
+    /// they're busy, put their own windows back where they remember them, or refuse to get smaller. Left alone, any of
+    /// that has windows lying on top of each other.
+    private func checkSoon(after delay: Double = 0.2) {
+        check?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.checkPlaces() }
+        check = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func checkPlaces() {
+        guard !suspended, !overviewOpen else { return }
+        // Mid-drag, or still placing: look again afterwards.
+        guard placing == 0, gesture == nil, NSEvent.pressedMouseButtons == 0 else { return checkSoon() }
+        let now = CACurrentMediaTime()
+        var next: Double?, minWidths: [WindowID: CGFloat] = [:], minHeights: [WindowID: CGFloat] = [:]
+        for (id, want) in placed where isTiled(id) {
+            // A window as big as the screen is on its way in or out of fullscreen.
+            guard let real = SkyLight.bounds(id), real.size != stage.screen.frame.size else { continue }
+            taken[id] = real.size
+            let seen = CGSize(width: min(smallest[id]?.width ?? .infinity, real.width), height: min(smallest[id]?.height ?? .infinity, real.height))
+            smallest[id] = seen
+            let wide = real.width > want.width + 1, tall = real.height > want.height + 1 && want.height < area.height - 1
+            // Rounding to whole characters explains a little missing, not more.
+            let small = real.width < want.width - 40 || real.height < want.height - 40
+            let astray = abs(real.minX - want.minX) > 2 || abs(real.minY - want.minY) > 2
+            guard wide || tall || small || astray else { misses[id] = nil; continue }
+
+            var miss = misses[id].flatMap { $0.want == want && now - $0.last < 10 ? $0 : nil } ?? Miss(want: want)
+            // Never seen any smaller, so this is its minimum. Otherwise it only counts once asking has got us nowhere.
+            let gaveUp = miss.count >= 4, refused = miss.count >= 3
+            if wide, refused || real.width <= seen.width + 1 && miss.count > 0 { minWidths[id] = real.width }
+            if tall, refused || real.height <= seen.height + 1 && miss.count > 0 { minHeights[id] = real.height }
+            guard !gaveUp else { continue }
+            // Asked again after 0.2, 0.4, 0.8 and 1.6 seconds, then left alone for a while: some apps will always fight back.
+            let pause = 0.2 * pow(2, Double(miss.count))
+            if miss.count == 0 || now - miss.last >= pause * 0.9 {
+                miss.count += 1
+                miss.last = now
+                placed[id] = nil
             }
-            self.arrange()
-            guard !stubborn.isEmpty else { return }
-            let area = self.area
-            self.change { world in
-                world.minWidths.merge(stubborn) { $1 }
+            misses[id] = miss
+            next = min(next ?? .infinity, 0.2 * pow(2, Double(miss.count - 1)))
+        }
+        if !minWidths.isEmpty || !minHeights.isEmpty {
+            let area = area
+            change { world in
+                world.minWidths.merge(minWidths) { $1 }
+                world.minHeights = (world.minHeights ?? [:]).merging(minHeights) { $1 }
+                world.splitCrowdedStacks(area: area)
                 for w in world.workspaces.indices { world.reveal(w, area: area) }
             }
         }
+        arrange()
+        if let next { checkSoon(after: next) }
     }
 
     private func moved(_ id: WindowID) {
         if id == border.target, !stage.isUp { border.follow() }
+        if placed[id] != nil { checkSoon() }
     }
 
     private func mouseReleased() {

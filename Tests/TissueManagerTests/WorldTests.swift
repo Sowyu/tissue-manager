@@ -42,6 +42,23 @@ private func order(_ w: World, _ ws: Int = 0) -> [[WindowID]] { w.workspaces[ws]
     #expect(seen == [940, 1329, 1776, 940])
 }
 
+@Test func stacksShareHeightAroundMinimums() {
+    var w = world([1, 2, 3])
+    w.move(2, to: .stack(ws: 0, column: 0, row: 1), area: area)
+    w.minHeights = [1: 700]
+    let f = w.stripFrames(0, area: area)
+    #expect(f[1]!.height == 700 && f[1]!.maxY + 12 == f[2]!.minY && f[2]!.maxY == area.height)
+}
+
+@Test func aStackTooShortForItsWindowsSplits() {
+    var w = world([1, 2, 3])
+    w.move(2, to: .stack(ws: 0, column: 0, row: 1), area: area)
+    w.focus(2, area: area)
+    w.minHeights = [1: 700, 2: 600]
+    w.splitCrowdedStacks(area: area)
+    #expect(order(w) == [[1], [2], [3]] && w.focused == 2)
+}
+
 @Test func stubbornAppsKeepTheirMinimumWidth() {
     var w = world([1, 2], width: 0.25)
     w.minWidths[1] = 800

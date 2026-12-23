@@ -33,6 +33,8 @@ struct World: Codable, Equatable {
     var active = 0
     /// Widths apps refused to go below, learned from what they did when asked.
     var minWidths: [WindowID: CGFloat] = [:]
+    /// The same for heights, which only matter in a stack. Optional so older saved layouts still load.
+    var minHeights: [WindowID: CGFloat]?
     /// How wide floating windows were as columns, for when they go back. Optional so older saved layouts still load.
     private var columnWidths: [WindowID: CGFloat]?
     /// Where hidden, minimised and fullscreen windows were, for when they come back.
@@ -135,6 +137,7 @@ struct World: Codable, Equatable {
     mutating func forget(_ id: WindowID, area: CGRect) {
         remove(id, area: area)
         minWidths[id] = nil
+        minHeights?[id] = nil
         columnWidths?[id] = nil
         away?[id] = nil
     }
@@ -149,6 +152,8 @@ struct World: Codable, Equatable {
             if workspaces[w].floatingFocus == old { workspaces[w].floatingFocus = new }
         }
         minWidths[new] = minWidths.removeValue(forKey: old)
+        let height = minHeights?.removeValue(forKey: old)
+        minHeights?[new] = height
     }
 
     mutating func focus(_ id: WindowID, area: CGRect) {
@@ -367,17 +372,43 @@ struct World: Codable, Equatable {
         }
     }
 
+    /// How tall each window of a column is: equal shares, except that nothing gets less than its minimum.
+    func rowHeights(_ column: Column, area: CGRect) -> [CGFloat] {
+        let least = column.windows.map { minHeights?[$0] ?? 0 }
+        var room = area.height - Config.gap * CGFloat(least.count - 1), sharing = Set(least.indices)
+        // Whoever needs more than an equal share gets it, which leaves less for the others to share.
+        while let greedy = sharing.first(where: { least[$0] > room / CGFloat(sharing.count) }) {
+            sharing.remove(greedy)
+            room -= least[greedy]
+        }
+        return least.indices.map { sharing.contains($0) ? room / CGFloat(sharing.count) : least[$0] }
+    }
+
+    /// Gives windows their own column when their stack is too short for everyone's minimum height.
+    mutating func splitCrowdedStacks(area: CGRect) {
+        for w in workspaces.indices {
+            var c = 0
+            while c < workspaces[w].columns.count {
+                let column = workspaces[w].columns[c]
+                let needed = column.windows.map { minHeights?[$0] ?? 0 }.reduce(0, +) + Config.gap * CGFloat(column.windows.count - 1)
+                guard column.windows.count > 1, needed > area.height else { c += 1; continue }
+                let focused = column.focused, moved = workspaces[w].columns[c].windows.removeLast()
+                workspaces[w].columns.insert(Column(windows: [moved], width: column.width), at: c + 1)
+                if workspaces[w].focusedColumn > c || (workspaces[w].focusedColumn == c && focused == moved) { workspaces[w].focusedColumn += 1 }
+            }
+        }
+    }
+
     /// Tiled frames of one workspace in strip coordinates: x from the strip's start, y from the top of the area.
     func stripFrames(_ w: Int, area: CGRect) -> [WindowID: CGRect] {
         let xs = columnX(w, area: area)
         var out: [WindowID: CGRect] = [:]
         for (c, column) in workspaces[w].columns.enumerated() {
-            let width = columnWidth(w, c, area: area), n = CGFloat(column.windows.count)
-            let height = (area.height - Config.gap * (n - 1)) / n
-            for (r, id) in column.windows.enumerated() {
-                let top = (CGFloat(r) * (height + Config.gap)).rounded()
-                let bottom = (CGFloat(r) * (height + Config.gap) + height).rounded()
-                out[id] = CGRect(x: xs[c], y: top, width: width, height: bottom - top)
+            let width = columnWidth(w, c, area: area)
+            var y: CGFloat = 0
+            for (id, height) in zip(column.windows, rowHeights(column, area: area)) {
+                out[id] = CGRect(x: xs[c], y: y.rounded(), width: width, height: (y + height).rounded() - y.rounded())
+                y += height + Config.gap
             }
         }
         return out

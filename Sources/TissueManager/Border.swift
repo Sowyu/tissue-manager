@@ -35,7 +35,6 @@ final class Border {
         if id != target {
             target = id
             corner = SkyLight.cornerRadius(id) ?? 0
-            SkyLight.watch([id])
         }
         follow()
     }
