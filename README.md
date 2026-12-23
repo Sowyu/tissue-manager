@@ -7,7 +7,7 @@ A scrolling window manager for macOS. Your windows sit side by side on one long 
 
 Four fingers up opens the overview, where you can drag windows into a new order, stack them, or move them to another workspace. There's also a drop-down terminal.
 
-Animations run at 120 Hz. They move pictures of your windows, so a slow app doesn't hold them up. The app is 5 MB, and at rest it uses about 25 MB of memory and almost no CPU.
+Animations run at 120 Hz. They move pictures of your windows, so a slow app doesn't hold them up. The app is 6 MB, and it uses no measurable CPU while you're not touching the Mac.
 
 ![The Layout page in Settings](docs/settings.png)
 
@@ -46,6 +46,23 @@ These are the defaults. You can change all of them in Settings.
 | ⌃⌥ ` | Terminal |
 
 The terminal takes its colours and font from `~/.config/ghostty/config` if you have one.
+
+## Performance
+
+Measured in December 2026 on an M5 Pro MacBook Pro with 64 GB of memory and macOS 27.2.1. 100% CPU means one core.
+
+| | CPU | Memory |
+|---|---|---|
+| Nobody touching the Mac | 0% | 19 to 30 MB |
+| Everyday use | 2.6% | 30 MB |
+| Switching workspace every second | 3.9% | 26 MB |
+| Overview open | 0% | 38 MB |
+
+Memory peaks at about 195 MB for a moment, because a swipe holds full-size pictures of the windows it moves.
+
+A frame at 120 Hz has 8.3 ms. I timed 1,127 frames of swipes, resizes, drags and the overview on test windows. The median gap between frames was 8.3 ms, 8 frames came late, and the worst took 28 ms.
+
+The idle and everyday rows are from version 1.1. The rest was measured on builds shortly before 1.0.
 
 ## Good to know
 
