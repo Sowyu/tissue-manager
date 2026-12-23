@@ -1,0 +1,124 @@
+import Foundation
+
+/// Turns raw finger positions into swipes. Pure logic, fed one trackpad frame at a time.
+struct SwipeRecognizer {
+    struct Touch { var id: Int32; var x: Double; var y: Double }
+
+    enum Axis { case horizontal, vertical }
+    enum Event: Equatable {
+        /// Enough fingers are down that a swipe may follow; a good moment to take snapshots.
+        case prepare
+        /// May come again mid-swipe, when a late finger turns it into the overview.
+        case began(fingers: Int, axis: Axis)
+        /// Total travel so far along the axis, as a share of the trackpad's width or height. Right and up are positive.
+        case moved(Double)
+        /// Speed at lift-off, per second, in the same unit.
+        case ended(velocity: Double)
+    }
+
+    private enum State { case idle, watching, swiping(Int, Axis), ignoring }
+
+    /// Travel before a swipe commits: enough to be sure of its direction, and to let a slower finger land.
+    private static let slop = 0.028
+    /// Fingers never land together, so the count has to hold this long before it is believed. A clearly moving hand
+    /// doesn't have to wait.
+    private static let landing = 0.045, decisive = 0.075
+    /// A finger that lands just after a swipe has started still counts, within this much time and travel.
+    private static let lateFinger = (time: 0.35, travel: 0.22)
+    /// How long a finger may lose contact mid-swipe without ending it.
+    private static let lapse = 0.05
+    /// Speed is measured over the last stretch of movement only, so a pause before lifting means no fling.
+    private static let velocityWindow = 0.08
+
+    var swipeFingers = 3
+    var overviewFingers = 4
+    private var fewest: Int { min(swipeFingers, overviewFingers) }
+
+    /// Nothing in progress, and too few fingers for that to change.
+    func ignores(_ count: Int) -> Bool {
+        if case .idle = state { count < fewest } else { false }
+    }
+
+    private var state = State.idle
+    private var last: [Int32: Touch] = [:]
+    private var travel = (x: 0.0, y: 0.0)
+    private var fingers = 0
+    private var history: [(time: Double, travel: Double)] = []
+    private var landedAt = 0.0, beganAt = 0.0
+    private var lost: (at: Double, velocity: Double)?
+
+    mutating func feed(_ touches: [Touch], at time: Double) -> [Event] {
+        defer { last = Dictionary(touches.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) }
+        // Average movement of the fingers present in both frames: one landing or lifting never makes a jump.
+        let moved = touches.compactMap { t in last[t.id].map { (t.x - $0.x, t.y - $0.y) } }
+        let n = Double(max(moved.count, 1))
+        let dx = moved.reduce(0) { $0 + $1.0 } / n, dy = moved.reduce(0) { $0 + $1.1 } / n
+
+        switch state {
+        case .idle:
+            guard touches.count >= fewest else { return [] }
+            state = .watching
+            travel = (0, 0)
+            fingers = touches.count
+            landedAt = time
+            return [.prepare]
+
+        case .watching:
+            if touches.count < fewest { state = touches.isEmpty ? .idle : .ignoring; return [] }
+            // Fingers rarely land together: the count that matters is the highest seen before movement starts.
+            if touches.count > fingers { fingers = touches.count; landedAt = time; travel = (0, 0) }
+            travel.x += dx
+            travel.y += dy
+            let moved = max(abs(travel.x), abs(travel.y))
+            guard moved > Self.slop, time - landedAt >= Self.landing || moved > Self.decisive else { return [] }
+            let axis: Axis = abs(travel.x) > abs(travel.y) ? .horizontal : .vertical
+            guard fingers == swipeFingers || (fingers == overviewFingers && axis == .vertical) else {
+                state = .ignoring
+                return []
+            }
+            return [begin(axis, at: time)]
+
+        case let .swiping(count, axis):
+            if touches.count < count {
+                let since = lost ?? (time, velocity(at: time))
+                lost = since
+                guard touches.isEmpty || time - since.at > Self.lapse else { return [] }
+                state = touches.isEmpty ? .idle : .ignoring
+                return [.ended(velocity: since.velocity)]
+            }
+            lost = nil
+            // It was going to be the overview all along.
+            if touches.count == overviewFingers, count < overviewFingers, time - beganAt < Self.lateFinger.time,
+               max(abs(travel.x), abs(travel.y)) < Self.lateFinger.travel {
+                fingers = touches.count
+                return [begin(.vertical, at: time)]
+            }
+            travel.x += dx
+            travel.y += dy
+            let t = axis == .horizontal ? travel.x : travel.y
+            history.append((time, t))
+            history.removeAll { time - $0.time > Self.velocityWindow }
+            return [.moved(t)]
+
+        case .ignoring:
+            if touches.isEmpty { state = .idle }
+            return []
+        }
+    }
+
+    private mutating func begin(_ axis: Axis, at time: Double) -> Event {
+        state = .swiping(fingers, axis)
+        // Movement counts from here, so the view starts from rest instead of skipping the slop.
+        travel = (0, 0)
+        history = [(time, 0)]
+        beganAt = time
+        lost = nil
+        return .began(fingers: fingers, axis: axis)
+    }
+
+    private func velocity(at time: Double) -> Double {
+        let recent = history.filter { time - $0.time <= Self.velocityWindow }
+        guard let first = recent.first, let last = recent.last, last.time - first.time > 0.004 else { return 0 }
+        return (last.travel - first.travel) / (last.time - first.time)
+    }
+}
