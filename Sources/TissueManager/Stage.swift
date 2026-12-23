@@ -466,7 +466,7 @@ final class Stage: NSObject {
             let scrolled = pans[w].value(at: t), limit = overview.maxPan(w)
             // Only a strip with more to show fades, and only at the ends that have more.
             if z > 0, limit > 0 {
-                r.fade.fit(outline.size, left: min(scrolled / 60, 1) * z, right: min((limit - scrolled) / 60, 1) * z)
+                r.fade.fit(outline.size, left: min(scrolled / EdgeFade.width, 1) * z, right: min((limit - scrolled) / EdgeFade.width, 1) * z)
                 r.frame.mask = r.fade
             } else if r.frame.mask != nil {
                 r.frame.mask = nil
@@ -687,9 +687,9 @@ private final class StageView: NSView {
     }
 }
 
-/// Lets the ends of a scrolled strip melt into the glass instead of stopping dead.
+/// Softens the ends of a scrolled strip. Kept thin: over a longer stretch, a dark window on light glass turns to fog.
 private final class EdgeFade: CAGradientLayer {
-    private static let width: CGFloat = 130
+    static let width: CGFloat = 20
     /// Eased, because a straight ramp still shows where it starts.
     private static let ramp: [CGFloat] = [0, 0.1, 0.35, 0.68, 0.92, 1]
 
