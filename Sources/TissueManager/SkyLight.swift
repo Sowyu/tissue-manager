@@ -10,6 +10,7 @@ import AppKit
 @_silgen_name("SLSWindowIteratorAdvance") private func SLSWindowIteratorAdvance(_ iterator: CFTypeRef) -> Bool
 @_silgen_name("SLSWindowIteratorGetCornerRadii") private func SLSWindowIteratorGetCornerRadii(_ iterator: CFTypeRef, _ index: Int32) -> Unmanaged<CFArray>?
 @_silgen_name("SLSGetWindowBounds") private func SLSGetWindowBounds(_ cid: Int32, _ window: UInt32, _ frame: UnsafeMutablePointer<CGRect>) -> CGError
+@_silgen_name("SLSCopyAssociatedWindows") private func SLSCopyAssociatedWindows(_ cid: Int32, _ window: UInt32) -> Unmanaged<CFArray>?
 @_silgen_name("SLSCopyManagedDisplaySpaces") private func SLSCopyManagedDisplaySpaces(_ cid: Int32) -> Unmanaged<CFArray>?
 @_silgen_name("SLSRegisterNotifyProc") private func SLSRegisterNotifyProc(
     _ callback: @convention(c) (UInt32, UnsafeMutableRawPointer?, Int, UnsafeMutableRawPointer?) -> Void,
@@ -50,6 +51,15 @@ enum SkyLight {
         return SLSGetWindowBounds(connection, id, &frame) == .success ? frame : nil
     }
 
+    /// What an app has attached to this window and is showing in front of it, such as a popover or a sheet.
+    static func popovers(of id: WindowID) -> Set<WindowID> {
+        let group = SLSCopyAssociatedWindows(connection, id)?.takeRetainedValue() as? [WindowID] ?? []
+        guard group.count > 1 else { return [] }
+        let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], id) as? [[String: Any]] ?? []
+        let visible = above.filter { $0[kCGWindowAlpha as String] as? Double ?? 1 > 0 }.compactMap { $0[kCGWindowNumber as String] as? WindowID }
+        return Set(group).intersection(visible)
+    }
+
     static func isOrdinaryLevel(_ id: WindowID) -> Bool {
         let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]]
         return info?.first?[kCGWindowLayer as String] as? Int == 0
@@ -68,16 +78,26 @@ enum SkyLight {
     // MARK: Watching a window move
 
     private static var onMove: (WindowID) -> Void = { _ in }
+    private static var onComeOrGo: () -> Void = {}
 
-    /// Calls back on the main thread whenever a watched window moves, resizes or changes order.
-    static func startWatching(_ handler: @escaping (WindowID) -> Void) {
-        onMove = handler
+    /// Calls back on the main thread: `moved` whenever a watched window moves, resizes or changes order, `cameOrWent`
+    /// when any window at all appears or disappears.
+    static func startWatching(moved handleMove: @escaping (WindowID) -> Void, cameOrWent: @escaping () -> Void) {
+        onMove = handleMove
+        onComeOrGo = cameOrWent
         let moved: UInt32 = 806, resized: UInt32 = 807, reordered: UInt32 = 808
         for event in [moved, resized, reordered] {
             _ = SLSRegisterNotifyProc({ _, data, length, _ in
                 guard let data, length >= 4 else { return }
                 let id = data.load(as: UInt32.self)
                 if Thread.isMainThread { SkyLight.onMove(id) } else { DispatchQueue.main.async { SkyLight.onMove(id) } }
+            }, event, nil)
+        }
+        // A popover that closes sends one or the other, depending on how the app takes it away.
+        let hidden: UInt32 = 816, joinedSpace: UInt32 = 1325, leftSpace: UInt32 = 1326
+        for event in [hidden, joinedSpace, leftSpace] {
+            _ = SLSRegisterNotifyProc({ _, _, _, _ in
+                if Thread.isMainThread { SkyLight.onComeOrGo() } else { DispatchQueue.main.async { SkyLight.onComeOrGo() } }
             }, event, nil)
         }
     }

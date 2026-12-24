@@ -43,7 +43,7 @@ final class Manager {
 
     private(set) var world = World()
     private(set) var windows: [WindowID: Managed] = [:] {
-        didSet { if windows.keys != oldValue.keys { SkyLight.watch(Array(windows.keys)) } }
+        didSet { if windows.keys != oldValue.keys { watchWindows() } }
     }
     private var apps: [pid_t: AppAX] = [:]
     private var stage: Stage
@@ -116,7 +116,11 @@ final class Manager {
         world.setCount(Config.workspaceCount, area: area)
         world.refit(area: area)
         suspended = SkyLight.inFullscreenSpace
-        SkyLight.startWatching { [weak self] id in self?.moved(id) }
+        border.onPopovers = { [weak self] in self?.watchWindows() }
+        SkyLight.startWatching(moved: { [weak self] in self?.moved($0) }, cameOrWent: { [weak self] in
+            guard let self, self.showsRealBorder else { return }
+            self.border.findPopovers()
+        })
         watchWorkspace()
         // Dozens of background agents never show a window. They're picked up if they ever come to the front.
         let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -636,7 +640,7 @@ final class Manager {
     }
 
     private func moved(_ id: WindowID) {
-        if id == border.target { followBorder() }
+        if id == border.target || border.popovers.contains(id) { followBorder() }
         guard placed[id] != nil else { return }
         if isTiled(id) { return checkSoon() }
         // A floating window that grew or shrank by itself.
@@ -711,6 +715,11 @@ final class Manager {
 
     /// While the pictures cover it, nobody sees the real ring, and moving it would hold up the next frame.
     private var showsRealBorder: Bool { !stage.isUp || stage.isLeaving }
+
+    /// Each call replaces the last one's list.
+    private func watchWindows() {
+        SkyLight.watch(Array(border.popovers.union(windows.keys)))
+    }
 
     private func followBorder() {
         if showsRealBorder { border.follow() }
