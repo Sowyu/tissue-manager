@@ -88,6 +88,9 @@ enum SkyLight {
 
     // MARK: Focus
 
+    /// Switching apps keeps the window server busy for several frames, and the caller waits for it.
+    static let focusing = DispatchQueue(label: "focus", qos: .userInteractive)
+
     static func windowID(of element: AXUIElement) -> WindowID? {
         var id: CGWindowID = 0
         return _AXUIElementGetWindow(element, &id) == .success && id != 0 ? id : nil
@@ -95,7 +98,9 @@ enum SkyLight {
 
     /// Takes keyboard focus for ourselves. `NSApp.activate()` is only a request, which macOS turns down for an app
     /// that isn't already in front.
-    static func focusNothing() {
+    static func focusNothing() { focusing.async(execute: takeFocus) }
+
+    private static func takeFocus() {
         var psn = ProcessSerialNumber()
         guard GetProcessForPID(getpid(), &psn) == noErr else { return }
         let noWindows: UInt32 = 0x400

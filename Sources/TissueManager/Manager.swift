@@ -96,7 +96,8 @@ final class Manager {
     private enum Gesture { case columns(from: CGFloat), workspaces(from: Double), overview(from: Double), pan(from: CGFloat) }
 
     private var area: CGRect { stage.area }
-    private var hasPictures: Bool { CGPreflightScreenCaptureAccess() }
+    /// Asked once: it takes milliseconds, and the answer only changes for a fresh copy of the app.
+    private let hasPictures = CGPreflightScreenCaptureAccess()
     private var canAnimate: Bool { hasPictures && Config.now.animates }
 
     init() {
@@ -566,7 +567,7 @@ final class Manager {
                 }
             }
         }
-        border.follow()
+        followBorder()
         checkSoon()
     }
 
@@ -635,8 +636,7 @@ final class Manager {
     }
 
     private func moved(_ id: WindowID) {
-        // Behind the pictures too: some apps move late, and the ring has to be in place when the pictures go.
-        if id == border.target { border.follow() }
+        if id == border.target { followBorder() }
         guard placed[id] != nil else { return }
         if isTiled(id) { return checkSoon() }
         // A floating window that grew or shrank by itself.
@@ -709,7 +709,15 @@ final class Manager {
         change { $0.focus(id, area: area) }
     }
 
+    /// While the pictures cover it, nobody sees the real ring, and moving it would hold up the next frame.
+    private var showsRealBorder: Bool { !stage.isUp || stage.isLeaving }
+
+    private func followBorder() {
+        if showsRealBorder { border.follow() }
+    }
+
     private func updateBorder() {
+        guard showsRealBorder else { return }
         border.show(on: suspended || !Config.now.showsBorder ? nil : world.focused.flatMap { windows[$0] == nil ? nil : $0 })
     }
 
@@ -768,6 +776,8 @@ final class Manager {
             self.change { $0.move(id, to: drop, area: area) }
         }
         stage.onKey = { [weak self] event in self?.overviewKey(event) }
+        // Apps may have moved late, and the ring has to be in place as the pictures go.
+        stage.onLeaving = { [weak self] in self?.updateBorder() }
         stage.onHidden = { [weak self] in self?.updateBorder() }
     }
 

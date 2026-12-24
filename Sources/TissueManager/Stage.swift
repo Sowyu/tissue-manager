@@ -30,7 +30,8 @@ final class Stage: NSObject {
         return !NSEdgeInsetsEqual(new, dock)
     }
 
-    /// Set by the manager.
+    /// Set by the manager. Leaving means the pictures are at rest and about to fade.
+    var onLeaving: () -> Void = {}
     var onHidden: () -> Void = {}
     var onPick: (WindowID?, Int) -> Void = { _, _ in }
     var onDrop: (WindowID, World.Drop) -> Void = { _, _ in }
@@ -39,6 +40,7 @@ final class Stage: NSObject {
     var holds = false
 
     private(set) var isUp = false
+    private(set) var isLeaving = false
     private(set) var overviewOpen = false
     private var world = World()
     private var overview: Overview
@@ -67,6 +69,11 @@ final class Stage: NSObject {
     private var hovered: WindowID?
     private var drag: Drag?
     private var link: CADisplayLink?
+    /// All motion runs on this. It stands still while something keeps us from drawing, so what follows a hitch is the
+    /// next step of the movement and not a jump to wherever it would have been.
+    private var clock: Double { CACurrentMediaTime() - lost }
+    private var lost = 0.0
+    private var drawn: Double?
     private var heldSince: CFTimeInterval?
     /// Counts fade-outs; bumping it calls off the one in progress.
     private var fades = 0
@@ -201,7 +208,7 @@ final class Stage: NSObject {
         withoutAnimation {
             sync(floats: floats, sizes: sizes)
             for (id, image) in images { cards[id]?.show(image, full: true) }
-            render(at: CACurrentMediaTime())
+            render(at: clock)
         }
         panel.orderFrontRegardless()
         run()
@@ -243,6 +250,8 @@ final class Stage: NSObject {
         let mine = fades
         link?.invalidate()
         link = nil
+        isLeaving = true
+        onLeaving()
         // The picture and the window beneath match, so this only softens the difference in their shadows.
         NSAnimationContext.runAnimationGroup({ c in
             c.duration = 0.07
@@ -251,6 +260,7 @@ final class Stage: NSObject {
             guard let self, self.fades == mine else { return }
             self.panel.orderOut(nil)
             self.isUp = false
+            self.isLeaving = false
             withoutAnimation {
                 self.cards.values.forEach { $0.layer.removeFromSuperlayer() }
                 self.cards = [:]
@@ -283,7 +293,7 @@ final class Stage: NSObject {
 
     /// Heads for a new layout from wherever things are now.
     func follow(_ next: World, floats: [WindowID: CGRect], sizes: [WindowID: CGSize], overviewOpen open: Bool, fling: Fling? = nil) {
-        let now = CACurrentMediaTime()
+        let now = clock
         var speed: (row: Double?, view: Double?, zoom: Double?)
         switch fling {
         case let .row(v): speed.row = v
@@ -346,7 +356,7 @@ final class Stage: NSObject {
     /// Scrolls the strip under the pointer.
     func scroll(by points: CGFloat, at p: CGPoint) {
         guard overviewOpen, let w = overview.workspace(at: p) else { return }
-        pans[w].jump(to: min(max(pans[w].value(at: CACurrentMediaTime()) + points, 0), overview.maxPan(w)))
+        pans[w].jump(to: min(max(pans[w].value(at: clock) + points, 0), overview.maxPan(w)))
         run()
     }
 
@@ -354,7 +364,7 @@ final class Stage: NSObject {
     func beginPan() -> CGFloat {
         let mouse = NSEvent.mouseLocation
         panned = overview.workspace(at: CGPoint(x: mouse.x - screen.frame.minX, y: screen.frame.maxY - mouse.y)) ?? world.active
-        return pans[panned].value(at: CACurrentMediaTime())
+        return pans[panned].value(at: clock)
     }
 
     func track(pan: CGFloat) {
@@ -363,7 +373,7 @@ final class Stage: NSObject {
     }
 
     func endPan(at pan: CGFloat, fling: Double) {
-        pans[panned].go(to: min(max(pan, 0), overview.maxPan(panned)), at: CACurrentMediaTime(), fling: fling)
+        pans[panned].go(to: min(max(pan, 0), overview.maxPan(panned)), at: clock, fling: fling)
         run()
     }
 
@@ -385,11 +395,11 @@ final class Stage: NSObject {
 
     /// How far the camera is from the workspace it is heading for, in workspaces.
     var rowOffset: Double {
-        let off = row.value(at: CACurrentMediaTime()) - Double(world.active), n = Double(Config.workspaceCount)
+        let off = row.value(at: clock) - Double(world.active), n = Double(Config.workspaceCount)
         return Config.wrapsWorkspaces ? off - (off / n).rounded() * n : off
     }
-    var viewX: CGFloat { views[world.active].value(at: CACurrentMediaTime()) }
-    var zoomLevel: Double { zoom.value(at: CACurrentMediaTime()) }
+    var viewX: CGFloat { views[world.active].value(at: clock) }
+    var zoomLevel: Double { zoom.value(at: clock) }
 
     /// Makes the cards match the world: one per window, in the right row, heading for the right frame.
     private func sync(floats: [WindowID: CGRect], sizes: [WindowID: CGSize]) {
@@ -424,7 +434,9 @@ final class Stage: NSObject {
     private func run() {
         guard link == nil, isUp else { return }
         fades += 1
+        isLeaving = false
         heldSince = nil
+        drawn = nil
         NSAnimationContext.runAnimationGroup { c in
             c.duration = 0
             panel.animator().alphaValue = 1
@@ -437,7 +449,10 @@ final class Stage: NSObject {
 
     @objc private func tick(_ l: CADisplayLink) {
         // Draw for the moment the frame will be seen, not the moment it is prepared.
-        let now = l.targetTimestamp
+        let frame = l.targetTimestamp - l.timestamp, gap = drawn.map { l.targetTimestamp - $0 } ?? 0
+        if gap > frame * 2.5 { lost += gap - frame }
+        drawn = l.targetTimestamp
+        let now = l.targetTimestamp - lost
         withoutAnimation {
             scrollWhileDragging(over: min(l.targetTimestamp - l.timestamp, 1.0 / 60))
             render(at: now)
@@ -548,7 +563,7 @@ final class Stage: NSObject {
         let id = card(at: p)?.id
         guard id != hovered else { return }
         hovered = id
-        withoutAnimation { render(at: CACurrentMediaTime()) }
+        withoutAnimation { render(at: clock) }
     }
 
     func mouseDown(at p: CGPoint) {
@@ -573,7 +588,7 @@ final class Stage: NSObject {
             d.pointer = p
             drag = d
             aim()
-            render(at: CACurrentMediaTime())
+            render(at: clock)
         }
         run()
     }

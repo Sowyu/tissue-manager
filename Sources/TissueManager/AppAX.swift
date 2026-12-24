@@ -186,10 +186,12 @@ final class AppAX {
     }
 
     func focus(_ id: WindowID) {
-        SkyLight.focus(id, pid: pid)
-        perform { [self] in
-            guard let window = elements[id] else { return }
-            AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        SkyLight.focusing.async { [self] in
+            SkyLight.focus(id, pid: pid)
+            perform { [self] in
+                guard let window = elements[id] else { return }
+                AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+            }
         }
     }
 }
