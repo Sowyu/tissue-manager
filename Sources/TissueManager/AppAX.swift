@@ -40,7 +40,8 @@ final class AppAX {
         bundle = running.bundleIdentifier
         name = running.localizedName ?? ""
         app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 1)
+        // On the system-wide element it goes for every element, windows included; on the app it wouldn't.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1)
         let thread = Thread { [self] in
             runLoop = CFRunLoopGetCurrent()
             // An empty run loop returns at once; this source keeps it waiting for work.

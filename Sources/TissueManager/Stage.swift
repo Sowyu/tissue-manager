@@ -179,7 +179,7 @@ final class Stage: NSObject {
     }
 
     /// Puts the pictures up exactly where the windows are now.
-    func show(_ world: World, floats: [WindowID: CGRect], images: [WindowID: Snapshot]) {
+    func show(_ world: World, floats: [WindowID: CGRect], sizes: [WindowID: CGSize], images: [WindowID: Snapshot]) {
         isUp = true
         self.world = world
         row.jump(to: Double(world.active))
@@ -190,7 +190,7 @@ final class Stage: NSObject {
         oldSlots = overview.slots
         for w in pans.indices { pans[w].jump(to: overview.pan(showing: world.workspaces[w].focused, in: w, from: 0, centred: true)) }
         withoutAnimation {
-            sync(floats: floats)
+            sync(floats: floats, sizes: sizes)
             for (id, image) in images { cards[id]?.show(image, full: true) }
             render(at: CACurrentMediaTime())
         }
@@ -253,7 +253,7 @@ final class Stage: NSObject {
 
     /// The wallpaper is the biggest thing kept between swipes. After a quiet minute it goes, and the next swipe takes
     /// a new one.
-    private func letGoWhenIdle() {
+    func letGoWhenIdle() {
         idle?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isUp else { return }
@@ -273,7 +273,7 @@ final class Stage: NSObject {
     enum Fling { case row(Double), view(Double), zoom(Double) }
 
     /// Heads for a new layout from wherever things are now.
-    func follow(_ next: World, floats: [WindowID: CGRect], overviewOpen open: Bool, fling: Fling? = nil) {
+    func follow(_ next: World, floats: [WindowID: CGRect], sizes: [WindowID: CGSize], overviewOpen open: Bool, fling: Fling? = nil) {
         let now = CACurrentMediaTime()
         var speed: (row: Double?, view: Double?, zoom: Double?)
         switch fling {
@@ -290,19 +290,20 @@ final class Stage: NSObject {
             world = next
             overview = Overview(next, area: area)
             for card in cards.values { card.from = card.spot }
-            sync(floats: floats)
+            sync(floats: floats, sizes: sizes)
             let rearranged = cards.values.contains { $0.from != $0.to } || oldSlots != overview.slots
             if rearranged { morph.jump(to: 0); morph.go(to: 1, at: now) } else { morph.jump(to: 1) }
 
             let zoomed = zoom.value(at: now) > 0.98
             // Workspaces repeat every five, so going past the last workspace keeps moving the same way.
             let n = Double(Config.workspaceCount), here = row.value(at: now)
-            let target = Double(next.active) + (Config.wrapsWorkspaces ? ((here - Double(next.active)) / n).rounded() * n : 0)
+            let target = Double(next.active) + (Config.wrapsWorkspaces ? ((here - Double(next.active)) / n).rounded(.toNearestOrEven) * n : 0)
             // Fully zoomed out, the camera's resting place is out of sight and can just be set.
             if zoomed { row.jump(to: Double(next.active)) } else { row.go(to: target, at: now, fling: speed.row) }
             for w in views.indices {
                 let x = next.workspaces[w].viewX
-                if zoomed || w != next.active { views[w].jump(to: x) } else { views[w].go(to: x, at: now, fling: speed.view) }
+                // The one sliding out keeps scrolling as it goes.
+                if zoomed || (w != next.active && w != before.active) { views[w].jump(to: x) } else { views[w].go(to: x, at: now, fling: speed.view) }
             }
             for w in pans.indices {
                 let focused = next.workspaces[w].focused
@@ -372,17 +373,27 @@ final class Stage: NSObject {
         run()
     }
 
+    /// How far the camera is from the workspace it is heading for, in workspaces.
+    var rowOffset: Double {
+        let off = row.value(at: CACurrentMediaTime()) - Double(world.active), n = Double(Config.workspaceCount)
+        return Config.wrapsWorkspaces ? off - (off / n).rounded() * n : off
+    }
     var viewX: CGFloat { views[world.active].value(at: CACurrentMediaTime()) }
     var zoomLevel: Double { zoom.value(at: CACurrentMediaTime()) }
 
     /// Makes the cards match the world: one per window, in the right row, heading for the right frame.
-    private func sync(floats: [WindowID: CGRect]) {
+    private func sync(floats: [WindowID: CGRect], sizes: [WindowID: CGSize]) {
         var alive: Set<WindowID> = []
         for w in world.workspaces.indices {
             let strip = world.stripFrames(w, area: area)
+            // Focusing a tile brings the real one in front of any floating window it overlaps.
+            let front = world.workspaces[w].focused.flatMap { strip[$0] }?.offsetBy(dx: area.minX - world.workspaces[w].viewX, dy: area.minY)
+            let covered = front.map { f in world.workspaces[w].floating.contains { floats[$0]?.intersects(f) == true } } ?? false
+            rows[w].floats.zPosition = covered ? -1 : 0
             for id in world.workspaces[w].windows {
                 let floating = strip[id] == nil
-                guard let frame = strip[id] ?? floats[id] else { continue }
+                guard var frame = strip[id] ?? floats[id] else { continue }
+                if !floating, let size = sizes[id] { frame.size = size }
                 alive.insert(id)
                 let spot = Card.Spot(rest: frame, overview: overview.frames[id] ?? frame)
                 let card = cards[id] ?? Card(id: id, spot: spot)
@@ -447,8 +458,10 @@ final class Stage: NSObject {
     }
 
     private func render(at t: Double) {
-        let z = zoom.value(at: t), p = morph.value(at: t), at = row.value(at: t)
+        let near = zoom.value(at: t), z = near < 0.0005 ? 0 : near, p = morph.value(at: t)
         let pitch = screen.frame.height + Config.gap, n = Double(Config.workspaceCount)
+        // Past the last workspace the camera is a whole round away from the row it shows.
+        let round = row.value(at: t), at = round - ((round - Double(world.active)) / n).rounded() * n
         let slots = slots(at: p)
         for (w, r) in rows.enumerated() {
             var d = Double(w) - at
@@ -490,7 +503,7 @@ final class Stage: NSObject {
         if hovered == card.id, overviewOpen {
             card.outline(Config.hoverColor, opacity: 1, scale: scale)
         } else if focused {
-            card.outline(nil, opacity: 1, scale: scale)
+            card.outline(nil, opacity: Config.now.showsBorder ? 1 : zoom, scale: scale)
         } else {
             card.outline(Config.idleBorderColor, opacity: zoom, scale: scale)
         }

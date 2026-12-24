@@ -29,6 +29,8 @@ struct SwipeRecognizer {
     private static let lapse = 0.05
     /// Speed is measured over the last stretch of movement only, so a pause before lifting means no fling.
     private static let velocityWindow = 0.08
+    /// Positions are shares of the pad, which is about this much wider than tall.
+    private static let aspect = 1.5
 
     var swipeFingers = 3
     var overviewFingers = 4
@@ -42,13 +44,15 @@ struct SwipeRecognizer {
     private var state = State.idle
     private var last: [Int32: Touch] = [:]
     private var travel = (x: 0.0, y: 0.0)
+    /// Where each finger was when the hand landed.
+    private var origins: [Int32: Touch] = [:]
     private var fingers = 0
     private var history: [(time: Double, travel: Double)] = []
     private var landedAt = 0.0, beganAt = 0.0
     private var lost: (at: Double, velocity: Double)?
 
     mutating func feed(_ touches: [Touch], at time: Double) -> [Event] {
-        defer { last = Dictionary(touches.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) }
+        defer { last = Self.byID(touches) }
         // Average movement of the fingers present in both frames: one landing or lifting never makes a jump.
         let moved = touches.compactMap { t in last[t.id].map { (t.x - $0.x, t.y - $0.y) } }
         let n = Double(max(moved.count, 1))
@@ -61,18 +65,19 @@ struct SwipeRecognizer {
             travel = (0, 0)
             fingers = touches.count
             landedAt = time
+            origins = Self.byID(touches)
             return [.prepare]
 
         case .watching:
             if touches.count < fewest { state = touches.isEmpty ? .idle : .ignoring; return [] }
             // Fingers rarely land together: the count that matters is the highest seen before movement starts.
-            if touches.count > fingers { fingers = touches.count; landedAt = time; travel = (0, 0) }
+            if touches.count > fingers { fingers = touches.count; landedAt = time; travel = (0, 0); origins = Self.byID(touches) }
             travel.x += dx
             travel.y += dy
             let moved = max(abs(travel.x), abs(travel.y))
             guard moved > Self.slop, time - landedAt >= Self.landing || moved > Self.decisive else { return [] }
-            let axis: Axis = abs(travel.x) > abs(travel.y) ? .horizontal : .vertical
-            guard fingers == swipeFingers || (fingers == overviewFingers && axis == .vertical) else {
+            let axis: Axis = abs(travel.x) * Self.aspect > abs(travel.y) ? .horizontal : .vertical
+            guard !spreads(touches, axis), fingers == swipeFingers || (fingers == overviewFingers && axis == .vertical) else {
                 state = .ignoring
                 return []
             }
@@ -103,6 +108,18 @@ struct SwipeRecognizer {
         case .ignoring:
             if touches.isEmpty { state = .idle }
             return []
+        }
+    }
+
+    private static func byID(_ touches: [Touch]) -> [Int32: Touch] { Dictionary(touches.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) }
+
+    /// Spreading or pinching: some finger goes clearly against the rest.
+    private func spreads(_ touches: [Touch], _ axis: Axis) -> Bool {
+        let way = axis == .horizontal ? travel.x : travel.y
+        return touches.contains { t in
+            guard let from = origins[t.id] else { return false }
+            let own = axis == .horizontal ? t.x - from.x : t.y - from.y
+            return own * way < 0 && abs(own) > Self.slop / 2
         }
     }
 

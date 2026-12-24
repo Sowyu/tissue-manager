@@ -65,6 +65,10 @@ final class Manager {
     /// Windows that aren't where they should be, and how often they've been asked.
     private var misses: [WindowID: Miss] = [:]
     private var check: DispatchWorkItem?
+    /// Hidden, minimised and fullscreen windows, and where they were last put.
+    private var away: [WindowID: (window: Managed, placed: CGRect?)] = [:]
+    /// The keyboard is in a window we don't manage: one on another display, or a pop-up.
+    private var outside = false
 
     private struct Miss { let want: CGRect; var count = 0; var last = 0.0 }
     private var placing = 0 { didSet { stage.holds = placing > 0 } }
@@ -83,7 +87,7 @@ final class Manager {
     /// An app brought forward from outside while the overview was open.
     private var leavingFor: pid_t?
 
-    private enum Gesture { case columns(from: CGFloat), workspaces, overview(from: Double), pan(from: CGFloat) }
+    private enum Gesture { case columns(from: CGFloat), workspaces(from: Double), overview(from: Double), pan(from: CGFloat) }
 
     private var area: CGRect { stage.area }
     private var hasPictures: Bool { CGPreflightScreenCaptureAccess() }
@@ -133,7 +137,19 @@ final class Manager {
             done.enter()
             apps[app]?.place(frames.map { (id: $0.0, frame: $0.1, resizes: $0.2) }, sized: { _ in }, finished: { done.leave() })
         }
+        // Hidden apps too: their windows would come back at the edge they were parked on.
+        for (id, (window, frame)) in away {
+            guard var f = frame, isParked(f) else { continue }
+            f.origin = isParked(window.floatFrame) ? area.origin : window.floatFrame.origin
+            done.enter()
+            window.app.place([(id: id, frame: f, resizes: false)], sized: { _ in }, finished: { done.leave() })
+        }
         _ = done.wait(timeout: .now() + 2)
+    }
+
+    private func isParked(_ frame: CGRect) -> Bool {
+        let shown = frame.intersection(displays.main)
+        return shown.width <= 1 || shown.height <= 1
     }
 
     private func watchWorkspace() {
@@ -173,13 +189,27 @@ final class Manager {
     private func remove(_ pid: pid_t) {
         guard let app = apps.removeValue(forKey: pid) else { return }
         app.stop()
+        away = away.filter { $0.value.window.app !== app }
         let gone = windows.filter { $0.value.app === app }.map(\.key)
         forget(gone)
     }
 
     private func spaceChanged() {
         suspended = SkyLight.inFullscreenSpace
-        if suspended { border.show(on: nil) } else { apps.values.forEach { $0.refresh() }; updateBorder() }
+        if suspended {
+            border.show(on: nil)
+            // The end of a swipe in progress won't be heard.
+            gesture = nil
+            overviewOpen = false
+            if stage.isUp { stage.follow(world, floats: floats, sizes: sizes, overviewOpen: false) }
+            return
+        }
+        apps.values.forEach { $0.refresh() }
+        // Whatever changed meanwhile was only written down.
+        arrange()
+        checkSoon()
+        updateBorder()
+        if let front = NSWorkspace.shared.frontmostApplication { apps[front.processIdentifier]?.readFocus() }
     }
 
     private func screenChanged() {
@@ -253,11 +283,14 @@ final class Manager {
             return (id, rule.floats == isTiled(id), rule.workspace)
         }
         guard !moves.isEmpty else { return }
-        change { world in
+        change(focuses: false) { world in
+            let shown = world.active, focused = world.focused
             for move in moves {
                 if move.toggles { world.toggleFloating(move.id, area: area) }
                 if let w = move.workspace { world.send(move.id, to: min(w, world.workspaces.count) - 1, area: area) }
             }
+            if let focused, world.workspace(of: focused) == shown { world.focus(focused, area: area) }
+            world.active = shown
         }
     }
 
@@ -284,20 +317,27 @@ final class Manager {
         // A native tab switch swaps one window for another in the same place: the new one takes over the spot.
         let listed = Set(infos.map(\.id))
         for old in windows.filter({ $0.value.app === app && !listed.contains($0.key) }).map(\.key) {
-            guard let frame = placed[old], let i = fresh.firstIndex(where: { $0.frame.isNear(frame) }) else { continue }
+            guard var frame = placed[old] else { continue }
+            if let size = taken[old] { frame.size = size }
+            guard let i = fresh.firstIndex(where: { $0.frame.isNear(frame) }) else { continue }
             let new = fresh.remove(at: i)
             windows[old] = nil
             windows[new.id] = Managed(app: app, title: new.title, floatFrame: new.frame)
             world.replace(old, with: new.id)
             placed[new.id] = placed.removeValue(forKey: old)
+            taken[new.id] = taken.removeValue(forKey: old)
+            smallest[new.id] = smallest.removeValue(forKey: old)
+            misses[old] = nil
             updateBorder()
             onChange()
         }
 
         // Windows on other displays are left to macOS until they're moved over.
-        fresh.removeAll { displays.isElsewhere($0.frame) && world.place(of: $0.id) == nil }
+        fresh.removeAll { displays.isElsewhere($0.frame) }
         for info in fresh.sorted(by: { world.returnOrder($0.id) < world.returnOrder($1.id) }) {
-            windows[info.id] = Managed(app: app, title: info.title, floatFrame: info.frame)
+            // One that was parked when it went away still remembers where it belongs.
+            windows[info.id] = Managed(app: app, title: info.title, floatFrame: away.removeValue(forKey: info.id)?.window.floatFrame ?? info.frame)
+            placed[info.id] = info.frame
             // Restored from last time: it already has its place.
             if world.place(of: info.id) != nil { arrange(); continue }
             let rule = rule(for: app, title: info.title)
@@ -311,13 +351,16 @@ final class Manager {
     private func closed(_ id: WindowID) { forget([id]) }
 
     private func forget(_ ids: [WindowID], forNow: Bool = false) {
+        if !forNow { ids.forEach { away[$0] = nil } }
         let known = ids.filter { windows[$0] != nil }
         guard !known.isEmpty else { return }
+        if forNow { known.forEach { away[$0] = (windows[$0]!, placed[$0]) } }
         known.forEach { windows[$0] = nil; placed[$0] = nil; taken[$0] = nil; smallest[$0] = nil; misses[$0] = nil }
         let area = area
         // From the right, so each one's column number still counts everything to its left.
         let order = known.sorted { (self.world.workspaces.flatMap(\.windows).firstIndex(of: $0) ?? 0) > (self.world.workspaces.flatMap(\.windows).firstIndex(of: $1) ?? 0) }
-        change { world in order.forEach { forNow ? world.setAside($0, area: area) : world.forget($0, area: area) } }
+        // Someone busy in fullscreen or on another display keeps the keyboard.
+        change(focuses: !outside && !suspended) { world in order.forEach { forNow ? world.setAside($0, area: area) : world.forget($0, area: area) } }
     }
 
     private func dropMissing() {
@@ -335,23 +378,23 @@ final class Manager {
 
     /// Every change goes through here. If nothing on screen would move it applies at once; otherwise the stage goes
     /// up first, showing things as they are, and then everything glides to where it now belongs.
-    private func change(show: Bool = true, fling: Stage.Fling? = nil, _ edit: @escaping (inout World) -> Void) {
-        if raising { waiting.append { [weak self] in self?.change(show: show, fling: fling, edit) }; return }
-        if stage.isUp { apply(edit, fling: fling); return }
+    private func change(show: Bool = true, fling: Stage.Fling? = nil, focuses: Bool = true, _ edit: @escaping (inout World) -> Void) {
+        if raising { waiting.append { [weak self] in self?.change(show: show, fling: fling, focuses: focuses, edit) }; return }
+        if stage.isUp { apply(edit, fling: fling, focuses: focuses); return }
         var next = world
         edit(&next)
-        guard show, canAnimate, !suspended, visible(next) != visible(world) else { apply(edit, fling: nil); return }
-        raiseStage(for: Set(visible(world).keys).union(visible(next).keys)) { [weak self] in self?.apply(edit, fling: fling) }
+        guard show, canAnimate, !suspended, visible(next) != visible(world) else { apply(edit, fling: nil, focuses: focuses); return }
+        raiseStage(for: Set(visible(world).keys).union(visible(next).keys)) { [weak self] in self?.apply(edit, fling: fling, focuses: focuses) }
     }
 
-    private func apply(_ edit: (inout World) -> Void, fling: Stage.Fling?) {
+    private func apply(_ edit: (inout World) -> Void, fling: Stage.Fling?, focuses: Bool) {
         let before = world
         edit(&world)
-        if stage.isUp { stage.follow(world, floats: floats, overviewOpen: overviewOpen, fling: fling) }
+        if stage.isUp { stage.follow(world, floats: floats, sizes: sizes, overviewOpen: overviewOpen, fling: fling) }
         // In the overview the real windows wait: they move once, when it closes.
         if !overviewOpen {
             arrange()
-            if world.focused != before.focused || world.active != before.active { focusWindow() }
+            if focuses, world.focused != before.focused || world.active != before.active { focusWindow() }
         }
         if stage.isUp { photographMissing() }
         updateBorder()
@@ -365,7 +408,7 @@ final class Manager {
         shoot.whenReady { [weak self] images in
             guard let self else { return }
             self.raising = false
-            self.stage.show(self.world, floats: self.floats, images: images)
+            self.stage.show(self.world, floats: self.floats, sizes: self.sizes, images: images)
             ready()
             let waiting = self.waiting
             self.waiting = []
@@ -384,6 +427,11 @@ final class Manager {
 
     private var floats: [WindowID: CGRect] {
         windows.filter { !isTiled($0.key) }.mapValues(\.floatFrame)
+    }
+
+    /// What tiles really measure, where that isn't quite what they were given.
+    private var sizes: [WindowID: CGSize] {
+        taken.filter { id, size in placed[id].map { $0.size != size && $0.width >= size.width && $0.height >= size.height } ?? false && isTiled(id) }
     }
 
     private func isTiled(_ id: WindowID) -> Bool {
@@ -421,10 +469,9 @@ final class Manager {
         var work: [pid_t: [(id: WindowID, frame: CGRect, resizes: Bool)]] = [:]
         for (id, frame) in frames(world) {
             guard let window = windows[id], placed[id] != frame else { continue }
-            // Floating windows that have never been moved are already where they belong.
-            if placed[id] == nil, !isTiled(id), world.workspace(of: id) == world.active { placed[id] = frame; continue }
             let resizes = placed[id]?.size != frame.size
             placed[id] = frame
+            if resizes { taken[id] = nil }
             work[window.app.pid, default: []].append((id, frame, resizes))
         }
         for (pid, frames) in work {
@@ -485,7 +532,7 @@ final class Manager {
             // Never seen any smaller, so this is its minimum. Otherwise it only counts once asking has got us nowhere.
             let gaveUp = miss.count >= 4, refused = miss.count >= 3
             if wide, refused || real.width <= seen.width + 1 && miss.count > 0 { minWidths[id] = real.width }
-            if tall, refused || real.height <= seen.height + 1 && miss.count > 0 { minHeights[id] = real.height }
+            if tall, refused { minHeights[id] = real.height }
             // A slow app looks just like one that can't grow, so this always takes the full three tries.
             if refused, real.width < want.width - 40 { maxWidths[id] = real.width }
             guard !gaveUp else { continue }
@@ -516,16 +563,26 @@ final class Manager {
     private func moved(_ id: WindowID) {
         // Behind the pictures too: some apps move late, and the ring has to be in place when the pictures go.
         if id == border.target { border.follow() }
-        if placed[id] != nil { checkSoon() }
+        guard placed[id] != nil else { return }
+        if isTiled(id) { return checkSoon() }
+        // A floating window that grew or shrank by itself.
+        guard placing == 0, !stage.isUp, !suspended, world.workspace(of: id) == world.active, let now = SkyLight.bounds(id),
+              now.size != placed[id]?.size, !isParked(now), !displays.isElsewhere(now) else { return }
+        windows[id]?.floatFrame = now
+        placed[id] = now
     }
 
     private func mouseReleased() {
         // Something may have been dragged across from another display.
-        if !displays.others.isEmpty, let front = NSWorkspace.shared.frontmostApplication { apps[front.processIdentifier]?.refresh() }
+        let leaving = world.focused.flatMap { SkyLight.bounds($0) }.map(displays.isElsewhere) ?? false
+        if !displays.others.isEmpty, !leaving, let front = NSWorkspace.shared.frontmostApplication { apps[front.processIdentifier]?.refresh() }
         guard !stage.isUp, !suspended, let id = world.focused, let now = SkyLight.bounds(id), var was = placed[id] else { return }
         if let size = taken[id] { was.size = size }
         guard !now.isNear(was) else { return }
-        if displays.isElsewhere(now) { return forget([id]) }
+        if displays.isElsewhere(now) {
+            outside = true
+            return forget([id])
+        }
         guard isTiled(id) else {
             windows[id]?.floatFrame = now
             placed[id] = now
@@ -537,6 +594,7 @@ final class Manager {
             guard resized, case let .tiled(w, c, _) = world.place(of: id) else { return }
             world.minWidths[id] = nil
             world.maxWidths?[id] = nil
+            world.minHeights?[id] = nil
             world.workspaces[w].columns[c].width = min(max((now.width + Config.gap) / (area.width + Config.gap), 0.1), 1)
             world.reveal(w, area: area)
         }
@@ -545,6 +603,7 @@ final class Manager {
     // MARK: Focus
 
     private func focusWindow() {
+        outside = false
         quietUntil = Date().addingTimeInterval(0.35)
         if let id = world.focused, let window = windows[id] {
             window.app.focus(id)
@@ -560,6 +619,7 @@ final class Manager {
     }
 
     private func focusReported(_ id: WindowID) {
+        outside = windows[id] == nil
         if overviewOpen, let window = windows[id], window.app.pid == leavingFor {
             leavingFor = nil
             let area = area
@@ -654,9 +714,12 @@ final class Manager {
             self.overviewOpen = open
             self.leavingFor = nil
             if open { self.onTrick(.overview) }
-            self.stage.follow(self.world, floats: self.floats, overviewOpen: open, fling: velocity.map { .zoom($0) })
-            self.photographMissing()
-            if !open {
+            self.stage.follow(self.world, floats: self.floats, sizes: self.sizes, overviewOpen: open, fling: velocity.map { .zoom($0) })
+            if open {
+                self.photographMissing()
+            } else {
+                // Fresh ones: the pictures from before it opened may be minutes old.
+                self.stage.addPictures(of: Set(self.visible(self.world).keys), full: true)
                 self.arrange()
                 self.focusWindow()
                 self.updateBorder()
@@ -678,23 +741,35 @@ final class Manager {
         guard !suspended, Config.now.swipes else { return }
         switch event {
         case .prepare:
-            if canAnimate, !stage.isUp, !raising { early = Shoot(Set(visible(world).keys), by: stage) }
+            if canAnimate, !stage.isUp, !raising { prepare() }
         case let .began(fingers, axis):
             travel = 0
             if fingers == Config.now.overviewFingers {
                 // A late fourth finger: what the first three had started moving goes back while the overview opens.
-                if gesture != nil, stage.isUp { stage.follow(world, floats: floats, overviewOpen: overviewOpen) }
+                if gesture != nil, stage.isUp { stage.follow(world, floats: floats, sizes: sizes, overviewOpen: overviewOpen) }
                 begin(.overview(from: stage.isUp ? stage.zoomLevel : 0))
             } else if overviewOpen {
                 if axis == .horizontal { begin(.pan(from: stage.beginPan())) }
             } else {
-                begin(axis == .horizontal ? .columns(from: stage.isUp ? stage.viewX : world.workspaces[world.active].viewX) : .workspaces)
+                begin(axis == .horizontal ? .columns(from: stage.isUp ? stage.viewX : world.workspaces[world.active].viewX)
+                      : .workspaces(from: stage.isUp ? stage.rowOffset : 0))
             }
         case let .moved(t):
             travel = t * direction
             track()
         case let .ended(velocity):
             finish(velocity: velocity * direction)
+        }
+    }
+
+    /// Takes pictures ahead of the swipe that may follow, and lets go of them if it doesn't.
+    private func prepare() {
+        let shoot = Shoot(Set(visible(world).keys), by: stage)
+        early = shoot
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.early === shoot else { return }
+            self.early = nil
+            self.stage.letGoWhenIdle()
         }
     }
 
@@ -707,7 +782,8 @@ final class Manager {
         raiseStage(for: Set(visible(world).keys)) { [weak self] in
             guard let self else { return }
             self.track()
-            self.photographMissing(self.neighbours(of: g))
+            // A fourth finger may have turned it into the overview meanwhile.
+            self.photographMissing(self.neighbours(of: self.gesture ?? g))
         }
     }
 
@@ -732,7 +808,7 @@ final class Manager {
         guard let gesture, stage.isUp else { return }
         switch gesture {
         case let .columns(from): stage.track(viewX: from - travel * area.width / Config.columnTravel)
-        case .workspaces: stage.track(row: Double(world.active) + min(max(travel / Config.workspaceTravel, -1), 1))
+        case let .workspaces(from): stage.track(row: Double(world.active) + min(max(from + travel / Config.workspaceTravel, -1), 1))
         case let .overview(from): stage.track(zoom: from + travel / Config.overviewTravel)
         case let .pan(from): stage.track(pan: from - travel * area.width / Config.columnTravel)
         }
@@ -750,9 +826,9 @@ final class Manager {
             let scale = -area.width / Config.columnTravel
             onTrick(.columns)
             change(fling: .view(velocity * scale)) { $0.settleSwipe(projected: from + ahead * scale, area: area) }
-        case .workspaces:
+        case let .workspaces(from):
             onTrick(.workspaces)
-            let step = Int(min(max(ahead / Config.workspaceTravel, -1), 1).rounded())
+            let step = Int(min(max(from + ahead / Config.workspaceTravel, -1), 1).rounded())
             change(fling: .row(velocity / Config.workspaceTravel)) { $0.switchWorkspace(by: step) }
         case let .overview(from):
             // Four fingers going up can only mean one thing, so a third of the way is enough either way.
