@@ -117,9 +117,16 @@ final class AppAX {
               !isAway(window), let frame = window.frame else { return nil }
         let subrole = window.value(kAXSubroleAttribute) as? String
         guard [kAXStandardWindowSubrole, kAXDialogSubrole, kAXFloatingWindowSubrole].contains(subrole) else { return nil }
+        guard !isHelper(window, size: frame.size) else { return nil }
         // A window without a zoom button, or with a fixed size, is a dialog, a palette or a settings pane.
         let tiles = subrole == kAXStandardWindowSubrole && window.canSet(kAXSizeAttribute) && window.value(kAXFullScreenButtonAttribute) != nil
         return WindowInfo(id: id, title: window.value(kAXTitleAttribute) as? String ?? "", frame: frame, tiles: tiles)
+    }
+
+    /// Apps put up tiny bare windows of their own, for a moment and often see-through, say to drag a piece of text.
+    private static func isHelper(_ window: AXUIElement, size: CGSize) -> Bool {
+        guard min(size.width, size.height) < 100 else { return false }
+        return [kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute].allSatisfy { window.value($0) == nil }
     }
 
     // MARK: Watching
