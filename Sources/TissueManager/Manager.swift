@@ -98,8 +98,9 @@ final class Manager {
 
     func start(restoring saved: World?) {
         if let saved { world = saved }
-        // Apps change; whichever still refuse to be narrow will say so again.
+        // Apps change; whichever still refuse a size will say so again.
         world.minWidths = [:]
+        world.maxWidths = nil
         world.minHeights = nil
         world.setCount(Config.workspaceCount, area: area)
         suspended = SkyLight.inFullscreenSpace
@@ -452,8 +453,8 @@ final class Manager {
     }
 
     /// Compares the real windows with the layout, a moment after anything moved. Apps resize late, miss a request while
-    /// they're busy, put their own windows back where they remember them, or refuse to get smaller. Left alone, any of
-    /// that has windows lying on top of each other.
+    /// they're busy, put their own windows back where they remember them, or refuse a size. Left alone, any of that has
+    /// windows lying on top of each other, or gaps between them.
     private func checkSoon(after delay: Double = 0.2) {
         check?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.checkPlaces() }
@@ -466,7 +467,7 @@ final class Manager {
         // Mid-drag, or still placing: look again afterwards.
         guard placing == 0, gesture == nil, NSEvent.pressedMouseButtons == 0 else { return checkSoon() }
         let now = CACurrentMediaTime()
-        var next: Double?, minWidths: [WindowID: CGFloat] = [:], minHeights: [WindowID: CGFloat] = [:]
+        var next: Double?, minWidths: [WindowID: CGFloat] = [:], minHeights: [WindowID: CGFloat] = [:], maxWidths: [WindowID: CGFloat] = [:]
         for (id, want) in placed where isTiled(id) {
             // A window as big as the screen is on its way in or out of fullscreen.
             guard let real = SkyLight.bounds(id), real.size != stage.screen.frame.size else { continue }
@@ -484,6 +485,8 @@ final class Manager {
             let gaveUp = miss.count >= 4, refused = miss.count >= 3
             if wide, refused || real.width <= seen.width + 1 && miss.count > 0 { minWidths[id] = real.width }
             if tall, refused || real.height <= seen.height + 1 && miss.count > 0 { minHeights[id] = real.height }
+            // A slow app looks just like one that can't grow, so this always takes the full three tries.
+            if refused, real.width < want.width - 40 { maxWidths[id] = real.width }
             guard !gaveUp else { continue }
             // Asked again after 0.2, 0.4, 0.8 and 1.6 seconds, then left alone for a while: some apps will always fight back.
             let pause = 0.2 * pow(2, Double(miss.count))
@@ -495,10 +498,11 @@ final class Manager {
             misses[id] = miss
             next = min(next ?? .infinity, 0.2 * pow(2, Double(miss.count - 1)))
         }
-        if !minWidths.isEmpty || !minHeights.isEmpty {
+        if !minWidths.isEmpty || !minHeights.isEmpty || !maxWidths.isEmpty {
             let area = area
             change { world in
                 world.minWidths.merge(minWidths) { $1 }
+                world.maxWidths = (world.maxWidths ?? [:]).merging(maxWidths) { $1 }
                 world.minHeights = (world.minHeights ?? [:]).merging(minHeights) { $1 }
                 world.splitCrowdedStacks(area: area)
                 for w in world.workspaces.indices { world.reveal(w, area: area) }
@@ -530,6 +534,7 @@ final class Manager {
         change { world in
             guard resized, case let .tiled(w, c, _) = world.place(of: id) else { return }
             world.minWidths[id] = nil
+            world.maxWidths?[id] = nil
             world.workspaces[w].columns[c].width = min(max((now.width + Config.gap) / (area.width + Config.gap), 0.1), 1)
             world.reveal(w, area: area)
         }

@@ -66,6 +66,16 @@ private func order(_ w: World, _ ws: Int = 0) -> [[WindowID]] { w.workspaces[ws]
     #expect(w.columnX(0, area: area)[1] == 812)
 }
 
+@Test func columnsAreNoWiderThanTheirWindowsCanBe() {
+    var w = world([1, 2], width: 0.5)
+    w.maxWidths = [1: 757]
+    #expect(w.columnWidth(0, 0, area: area) == 757)
+    #expect(w.columnX(0, area: area)[1] == 769)
+    // Stacked with a window that can fill the column, the column keeps its width.
+    w.move(2, to: .stack(ws: 0, column: 0, row: 1), area: area)
+    #expect(w.columnWidth(0, 0, area: area) == 882)
+}
+
 @Test func swipeMovesOneColumnAtMost() {
     var w = world([1, 2, 3, 4])
     w.focusColumn(by: -3, area: area)

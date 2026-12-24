@@ -33,7 +33,9 @@ struct World: Codable, Equatable {
     var active = 0
     /// Widths apps refused to go below, learned from what they did when asked.
     var minWidths: [WindowID: CGFloat] = [:]
-    /// The same for heights, which only matter in a stack. Optional so older saved layouts still load.
+    /// Widths apps refused to go above: System Settings has just the one. Optional so older saved layouts still load.
+    var maxWidths: [WindowID: CGFloat]?
+    /// The least they accept for heights, which only matter in a stack. Optional so older saved layouts still load.
     var minHeights: [WindowID: CGFloat]?
     /// How wide floating windows were as columns, for when they go back. Optional so older saved layouts still load.
     private var columnWidths: [WindowID: CGFloat]?
@@ -137,6 +139,7 @@ struct World: Codable, Equatable {
     mutating func forget(_ id: WindowID, area: CGRect) {
         remove(id, area: area)
         minWidths[id] = nil
+        maxWidths?[id] = nil
         minHeights?[id] = nil
         columnWidths?[id] = nil
         away?[id] = nil
@@ -152,6 +155,8 @@ struct World: Codable, Equatable {
             if workspaces[w].floatingFocus == old { workspaces[w].floatingFocus = new }
         }
         minWidths[new] = minWidths.removeValue(forKey: old)
+        let most = maxWidths?.removeValue(forKey: old)
+        maxWidths?[new] = most
         let height = minHeights?.removeValue(forKey: old)
         minHeights?[new] = height
     }
@@ -307,7 +312,9 @@ struct World: Codable, Equatable {
     func columnWidth(_ w: Int, _ c: Int, area: CGRect) -> CGFloat {
         let column = workspaces[w].columns[c]
         let wanted = ((area.width + Config.gap) * column.width - Config.gap).rounded()
-        return max(wanted, column.windows.compactMap { minWidths[$0] }.max() ?? 0)
+        // No wider than its windows can fill, or the wallpaper shows through beside them.
+        let most = column.windows.map { maxWidths?[$0] ?? .infinity }.max() ?? .infinity
+        return max(min(wanted, most), column.windows.compactMap { minWidths[$0] }.max() ?? 0)
     }
 
     /// Each column's left edge along the strip, plus one last entry for the end of the strip.
