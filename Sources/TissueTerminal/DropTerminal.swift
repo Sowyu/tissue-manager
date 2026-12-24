@@ -29,12 +29,18 @@ public final class DropTerminal {
         shell = ShellSession(config: config)
         panel = DropPanel(terminal: shell.view, config: config)
         shell.onExit = { [weak self] in self?.hide() }
+        panel.onClose = { [weak self] in self?.hide() }
         if let screen = NSScreen.main { panel.fit(to: screen) }
         shell.startIfNeeded()
     }
 
     public func toggle(on screen: NSScreen) {
         if isVisible { hide() } else { show(on: screen) }
+    }
+
+    /// Keeps an open terminal in place when the display changes.
+    public func refit(on screen: NSScreen) {
+        if isVisible { panel.fit(to: screen) }
     }
 
     private func show(on screen: NSScreen) {

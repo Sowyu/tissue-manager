@@ -14,6 +14,6 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [.unsafeFlags(["-F", "/System/Library/PrivateFrameworks"]), .linkedFramework("SkyLight")]
         ),
-        .testTarget(name: "TissueManagerTests", dependencies: ["TissueManager"], swiftSettings: [.swiftLanguageMode(.v5)]),
+        .testTarget(name: "TissueManagerTests", dependencies: ["TissueManager", "TissueTerminal"], swiftSettings: [.swiftLanguageMode(.v5)]),
     ]
 )

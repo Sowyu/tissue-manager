@@ -15,6 +15,9 @@ final class DropPanel: NSPanel {
 
     var look = DropTerminal.Look(width: 0.5, height: 0.35, tint: 0.82, top: 44) { didSet { applyTint() } }
 
+    /// Cmd-Q or Cmd-W was pressed.
+    var onClose: () -> Void = {}
+
     private let background: NSColor
     private let terminal: TerminalView
     private let padding: NSEdgeInsets
@@ -104,6 +107,8 @@ final class DropPanel: NSPanel {
         case "c": copySelection()
         case "v": terminal.paste(self)
         case "k": clear()
+        // Left to the main menu, Cmd-Q would quit the whole window manager.
+        case "q", "w": onClose()
         default: return super.performKeyEquivalent(with: event)
         }
         return true

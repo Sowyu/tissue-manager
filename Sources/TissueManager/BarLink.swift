@@ -37,6 +37,8 @@ final class BarLink {
         try? FileManager.default.createDirectory(atPath: (BarLink.path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         unlink(BarLink.path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        // The terminal's shell would inherit these, and a bar never notices we're gone while one is still open.
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         let bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
@@ -70,6 +72,7 @@ final class BarLink {
         let fd = Darwin.accept(listener, nil, nil)
         guard fd >= 0 else { return }
         _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         source.setEventHandler { [weak self] in self?.read(fd) }
         source.setCancelHandler { close(fd) }

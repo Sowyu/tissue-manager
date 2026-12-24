@@ -12,7 +12,8 @@ struct LoginShell {
     static var current: LoginShell { LoginShell(inherited: ProcessInfo.processInfo.environment) }
 
     init(inherited: [String: String]) {
-        path = inherited["SHELL"] ?? Self.shellFromUserRecord ?? "/bin/zsh"
+        // The shell on record may since have been uninstalled.
+        path = [inherited["SHELL"], Self.shellFromUserRecord].compactMap { $0 }.first(where: FileManager.default.isExecutableFile) ?? "/bin/zsh"
         // Only these pass through: variables of whatever launched the host (another terminal, Xcode) would mislead programs.
         let passedThrough = ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "SSH_AUTH_SOCK", "XPC_FLAGS", "__CF_USER_TEXT_ENCODING"]
         var variables = inherited.filter { passedThrough.contains($0.key) || $0.key.hasPrefix("LC_") }

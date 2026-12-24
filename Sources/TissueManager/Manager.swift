@@ -186,6 +186,7 @@ final class Manager {
         guard let screen = NSScreen.screens.first else { return }
         let before = displays
         displays = .current
+        if terminalExists { terminal.refit(on: screen) }
         if screen.frame != stage.screen.frame { return rebuildStage(on: screen) }
         // The Dock or the menu bar changed size, or came or went.
         if stage.fitAround(screen) {

@@ -20,6 +20,8 @@ final class ShellSession {
         guard !isRunning else { return }
         if hasRunBefore {
             view.resetToInitialState()
+            // A reset leaves the cursor hidden if the last program did.
+            view.feed(text: "\u{1b}[?25h")
             view.clearScrollback()
         }
         let shell = LoginShell.current
