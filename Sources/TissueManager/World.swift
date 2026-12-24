@@ -76,12 +76,12 @@ struct World: Codable, Equatable {
     /// Opens a new column to the right of the focused one.
     mutating func insert(_ id: WindowID, workspace w: Int, floats: Bool, focus: Bool, area: CGRect) {
         guard place(of: id) == nil else { return }
+        // With no tiles, the last floating window has the focus. Say so before another takes that place.
+        if !focus, workspaces[w].columns.isEmpty, workspaces[w].floatingFocus == nil { workspaces[w].floatingFocus = workspaces[w].floating.last }
         if floats {
             workspaces[w].floating.append(id)
         } else {
             let at = workspaces[w].columns.isEmpty ? 0 : workspaces[w].focusedColumn + 1
-            // Alone until now, a floating window had the focus without being told so.
-            if !focus, at == 0, workspaces[w].floatingFocus == nil { workspaces[w].floatingFocus = workspaces[w].floating.last }
             workspaces[w].columns.insert(Column(windows: [id]), at: at)
         }
         if focus { self.focus(id, area: area) }
