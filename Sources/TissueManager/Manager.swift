@@ -513,7 +513,8 @@ final class Manager {
     }
 
     private func moved(_ id: WindowID) {
-        if id == border.target, !stage.isUp { border.follow() }
+        // Behind the pictures too: some apps move late, and the ring has to be in place when the pictures go.
+        if id == border.target { border.follow() }
         if placed[id] != nil { checkSoon() }
     }
 
