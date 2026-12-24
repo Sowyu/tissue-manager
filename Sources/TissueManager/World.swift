@@ -361,40 +361,41 @@ struct World: Codable, Equatable {
         workspaces[w].viewX = v
     }
 
-    /// Resting positions for a swipe: a column flush with the left edge or flush with the right.
-    func snapPoints(_ w: Int, area: CGRect) -> [CGFloat] {
+    /// Where swipes rest: each column in turn at the left edge, and the end of the strip.
+    func swipeStops(_ w: Int, area: CGRect) -> [CGFloat] {
         let xs = columnX(w, area: area), limit = maxViewX(w, area: area)
-        var points: Set<CGFloat> = [0, limit]
+        var stops: Set<CGFloat> = [0, limit]
         for c in workspaces[w].columns.indices {
-            points.insert(min(xs[c], limit))
-            points.insert(max(0, xs[c] + columnWidth(w, c, area: area) - area.width))
+            // A stop just short of the end would make for a swipe that hardly moves.
+            if xs[c] < limit - area.width * 0.1 { stops.insert(xs[c]) }
+            // A column wider than the screen takes two swipes to see all of.
+            let far = xs[c] + columnWidth(w, c, area: area) - area.width
+            if far > xs[c] + 1, far < limit { stops.insert(far) }
         }
-        return points.sorted()
+        return stops.sorted()
     }
 
-    /// How far one swipe can go from where the view rests: a snap point either way.
+    /// How far one swipe can go from where the view rests, or is about to: one stop either way.
     func swipeReach(area: CGRect) -> ClosedRange<CGFloat> {
-        let points = snapPoints(active, area: area), start = workspaces[active].viewX
-        return (points.last { $0 < start - 1 } ?? min(start, points[0]))...(points.first { $0 > start + 1 } ?? max(start, points[points.count - 1]))
+        let stops = swipeStops(active, area: area), start = workspaces[active].viewX
+        return (stops.last { $0 < start - 1 } ?? min(start, stops[0]))...(stops.first { $0 > start + 1 } ?? max(start, stops[stops.count - 1]))
     }
 
-    /// Ends a sideways swipe: rests on the nearest snap point to where it was heading, one step away at most,
-    /// and moves focus to a column that is actually in view.
-    mutating func settleSwipe(projected: CGFloat, area: CGRect) {
-        let reach = swipeReach(area: area)
-        let reachable = snapPoints(active, area: area).filter(reach.contains)
-        guard let rest = reachable.min(by: { abs($0 - projected) < abs($1 - projected) }) else { return }
+    /// Ends a sideways swipe: one stop along, and focus on a column that is actually in view. It counts from where the
+    /// view is heading rather than from where it is, so quick swipes add up. With no further to go, focus moves instead.
+    mutating func swipe(by step: Int, area: CGRect) {
+        let ws = workspaces[active]
+        guard step != 0, !ws.columns.isEmpty else { return }
+        let reach = swipeReach(area: area), rest = step > 0 ? reach.upperBound : reach.lowerBound
+        guard abs(rest - ws.viewX) > 1 else { return focusColumn(by: step, area: area) }
         workspaces[active].viewX = rest
         let xs = columnX(active, area: area)
-        let visible = workspaces[active].columns.indices.filter {
-            xs[$0] >= rest - 1 && xs[$0] + columnWidth(active, $0, area: area) <= rest + area.width + 1
-        }
-        let now = workspaces[active].focusedColumn
+        let visible = ws.columns.indices.filter { xs[$0] >= rest - 1 && xs[$0] + columnWidth(active, $0, area: area) <= rest + area.width + 1 }
         // A column wider than the screen never fits; whichever fills most of the view counts then.
         func shown(_ c: Int) -> CGFloat { min(xs[c] + columnWidth(active, c, area: area), rest + area.width) - max(xs[c], rest) }
-        let fullest = workspaces[active].columns.indices.max { shown($0) < shown($1) }
-        if let nearest = visible.min(by: { abs($0 - now) < abs($1 - now) }) ?? fullest {
-            if nearest != now { workspaces[active].floatingFocus = nil }
+        let fullest = ws.columns.indices.max { shown($0) < shown($1) }
+        if let nearest = visible.min(by: { abs($0 - ws.focusedColumn) < abs($1 - ws.focusedColumn) }) ?? fullest {
+            if nearest != ws.focusedColumn { workspaces[active].floatingFocus = nil }
             workspaces[active].focusedColumn = nearest
         }
     }

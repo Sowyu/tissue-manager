@@ -49,6 +49,8 @@ struct SwipeRecognizer {
     private var fingers = 0
     private var history: [(time: Double, travel: Double)] = []
     private var landedAt = 0.0, beganAt = 0.0
+    /// Speed from landing until the swipe began.
+    private var approach = 0.0
     private var lost: (at: Double, velocity: Double)?
 
     mutating func feed(_ touches: [Touch], at time: Double) -> [Event] {
@@ -69,7 +71,7 @@ struct SwipeRecognizer {
             return [.prepare]
 
         case .watching:
-            if touches.count < fewest { state = touches.isEmpty ? .idle : .ignoring; return [] }
+            if touches.count < fewest { return flick(liftedAt: time) }
             // Fingers rarely land together: the count that matters is the highest seen before movement starts.
             if touches.count > fingers { fingers = touches.count; landedAt = time; travel = (0, 0); origins = Self.byID(touches) }
             travel.x += dx
@@ -77,7 +79,7 @@ struct SwipeRecognizer {
             let moved = max(abs(travel.x), abs(travel.y))
             guard moved > Self.slop, time - landedAt >= Self.landing || moved > Self.decisive else { return [] }
             let axis: Axis = abs(travel.x) * Self.aspect > abs(travel.y) ? .horizontal : .vertical
-            guard !spreads(touches, axis), fingers == swipeFingers || (fingers == overviewFingers && axis == .vertical) else {
+            guard !spreads(touches, axis), swipes(along: axis) else {
                 state = .ignoring
                 return []
             }
@@ -88,7 +90,7 @@ struct SwipeRecognizer {
                 let since = lost ?? (time, velocity(at: time))
                 lost = since
                 guard touches.isEmpty || time - since.at > Self.lapse else { return [] }
-                state = touches.isEmpty ? .idle : .ignoring
+                state = touches.count < fewest ? .idle : .ignoring
                 return [.ended(velocity: since.velocity)]
             }
             lost = nil
@@ -106,9 +108,21 @@ struct SwipeRecognizer {
             return [.moved(t)]
 
         case .ignoring:
-            if touches.isEmpty { state = .idle }
+            // One finger may well stay down between two quick swipes.
+            if touches.count < fewest { state = .idle }
             return []
         }
+    }
+
+    private func swipes(along axis: Axis) -> Bool { fingers == swipeFingers || (fingers == overviewFingers && axis == .vertical) }
+
+    /// The hand is up again before the swipe could begin. If it had clearly moved, it was a quick one and counts whole.
+    private mutating func flick(liftedAt time: Double) -> [Event] {
+        state = .idle
+        let axis: Axis = abs(travel.x) * Self.aspect > abs(travel.y) ? .horizontal : .vertical
+        let moved = axis == .horizontal ? travel.x : travel.y
+        guard abs(moved) > Self.slop, swipes(along: axis) else { return [] }
+        return [.began(fingers: fingers, axis: axis), .moved(moved), .ended(velocity: moved / max(time - landedAt, 0.02))]
     }
 
     private static func byID(_ touches: [Touch]) -> [Int32: Touch] { Dictionary(touches.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) }
@@ -126,6 +140,7 @@ struct SwipeRecognizer {
     private mutating func begin(_ axis: Axis, at time: Double) -> Event {
         state = .swiping(fingers, axis)
         // Movement counts from here, so the view starts from rest instead of skipping the slop.
+        approach = (axis == .horizontal ? travel.x : travel.y) / max(time - landedAt, 0.02)
         travel = (0, 0)
         history = [(time, 0)]
         beganAt = time
@@ -135,7 +150,10 @@ struct SwipeRecognizer {
 
     private func velocity(at time: Double) -> Double {
         let recent = history.filter { time - $0.time <= Self.velocityWindow }
-        guard let first = recent.first, let last = recent.last, last.time - first.time > 0.004 else { return 0 }
+        guard let first = recent.first, let last = recent.last, last.time - first.time > 0.004 else {
+            // Over before there was time to measure it, unless the fingers had come to rest.
+            return time - beganAt < 0.03 ? approach : 0
+        }
         return (last.travel - first.travel) / (last.time - first.time)
     }
 }

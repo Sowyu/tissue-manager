@@ -79,14 +79,14 @@ private func order(_ w: World, _ ws: Int = 0) -> [[WindowID]] { w.workspaces[ws]
 @Test func swipeMovesOneColumnAtMost() {
     var w = world([1, 2, 3, 4])
     w.focusColumn(by: -3, area: area)
-    w.settleSwipe(projected: 9000, area: area)
+    w.swipe(by: 1, area: area)
     #expect(w.workspaces[0].viewX == 1788)
     #expect(w.focused == 2)
 }
 
 @Test func shortSwipeFallsBack() {
     var w = world([1, 2])
-    w.settleSwipe(projected: 1500, area: area)
+    w.swipe(by: 0, area: area)
     #expect(w.workspaces[0].viewX == 1788)
     #expect(w.focused == 2)
 }
@@ -95,7 +95,7 @@ private func order(_ w: World, _ ws: Int = 0) -> [[WindowID]] { w.workspaces[ws]
     var w = world([1, 2, 3], width: 0.5)
     w.focusColumn(by: -1, area: area)
     #expect(w.focused == 2)
-    w.settleSwipe(projected: 0, area: area)
+    w.swipe(by: -1, area: area)
     #expect(w.focused == 2)
     #expect(w.workspaces[0].viewX == 0)
 }
@@ -324,6 +324,28 @@ private func touches(_ n: Int, _ x: Double, _ y: Double) -> [SwipeRecognizer.Tou
     var w = world([1, 2])
     w.minWidths[2] = area.width + 200
     w.focus(1, area: area)
-    w.settleSwipe(projected: 5000, area: area)
+    w.swipe(by: 1, area: area)
     #expect(w.focused == 2)
+}
+
+@Test func everySwipeMovesAWholeColumn() {
+    // The layout this was reported with: full, half, one that can't grow, three quarters.
+    var w = world([1, 2, 3, 4], width: 0.5)
+    w.workspaces[0].columns[0].width = 1
+    w.workspaces[0].columns[3].width = 0.75
+    w.maxWidths = [3: 757]
+    w.focus(1, area: area)
+    var stops: [CGFloat] = [w.workspaces[0].viewX], focus = [w.focused]
+    for _ in 1...3 { w.swipe(by: 1, area: area); stops.append(w.workspaces[0].viewX); focus.append(w.focused) }
+    #expect(focus == [1, 2, 3, 4])
+    #expect(zip(stops, stops.dropFirst()).allSatisfy { $1 - $0 > 300 })
+    for _ in 1...3 { w.swipe(by: -1, area: area) }
+    #expect(w.focused == 1 && w.workspaces[0].viewX == 0)
+}
+
+@Test func swipesMoveTheFocusWhenEverythingFits() {
+    var w = world([1, 2], width: 0.5)
+    w.focus(1, area: area)
+    w.swipe(by: 1, area: area)
+    #expect(w.focused == 2 && w.workspaces[0].viewX == 0)
 }

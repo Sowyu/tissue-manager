@@ -900,6 +900,10 @@ final class Manager {
         }
     }
 
+    /// One swipe, one step, whichever way it was going. `share` is how much of a screen it would have covered; less than
+    /// this was a change of mind.
+    private static func step(_ share: Double) -> Int { abs(share) < 0.2 ? 0 : share > 0 ? 1 : -1 }
+
     private func finish(velocity: Double) {
         guard let g = gesture else { return }
         gesture = nil
@@ -908,13 +912,14 @@ final class Manager {
         let ahead = travel + velocity * glide
         let area = area
         switch g {
-        case let .columns(from):
+        case .columns:
             let scale = -area.width / Config.columnTravel
             onTrick(.columns)
-            change(fling: .view(velocity * scale)) { $0.settleSwipe(projected: from + ahead * scale, area: area) }
-        case let .workspaces(from):
+            let step = Manager.step(ahead * scale / area.width)
+            change(fling: .view(velocity * scale)) { $0.swipe(by: step, area: area) }
+        case .workspaces:
             onTrick(.workspaces)
-            let step = Int(min(max(from + ahead / Config.workspaceTravel, -1), 1).rounded())
+            let step = Manager.step(ahead / Config.workspaceTravel)
             change(fling: .row(velocity / Config.workspaceTravel)) { $0.switchWorkspace(by: step) }
         case let .overview(from):
             // Four fingers going up can only mean one thing, so a third of the way is enough either way.
