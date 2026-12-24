@@ -117,10 +117,7 @@ final class Manager {
         world.refit(area: area)
         suspended = SkyLight.inFullscreenSpace
         border.onPopovers = { [weak self] in self?.watchWindows() }
-        SkyLight.startWatching(moved: { [weak self] in self?.moved($0) }, cameOrWent: { [weak self] in
-            guard let self, self.showsRealBorder else { return }
-            self.border.findPopovers()
-        })
+        SkyLight.startWatching(moved: { [weak self] in self?.moved($0) }, cameOrWent: { [weak self] in self?.findPopovers() })
         watchWorkspace()
         // Dozens of background agents never show a window. They're picked up if they ever come to the front.
         let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -719,6 +716,16 @@ final class Manager {
     /// Each call replaces the last one's list.
     private func watchWindows() {
         SkyLight.watch(Array(border.popovers.union(windows.keys)))
+    }
+
+    /// The news that a window appeared can arrive before the window server lists it, so look a few times.
+    private func findPopovers() {
+        for delay in [0, 0.03, 0.1, 0.3] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.showsRealBorder else { return }
+                self.border.findPopovers()
+            }
+        }
     }
 
     private func followBorder() {
