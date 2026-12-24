@@ -594,6 +594,9 @@ final class Manager {
             taken[id] = real.size
             let seen = CGSize(width: min(smallest[id]?.width ?? .infinity, real.width), height: min(smallest[id]?.height ?? .infinity, real.height))
             smallest[id] = seen
+            // It can be smaller after all; it was only slow.
+            if world.minWidths[id].map({ real.width < $0 - 1 }) == true { world.minWidths[id] = nil }
+            if world.minHeights?[id].map({ real.height < $0 - 1 }) == true { world.minHeights?[id] = nil }
             let wide = real.width > want.width + 1, tall = real.height > want.height + 1 && want.height < area.height - 1
             // Rounding to whole characters explains a little missing, not more.
             let small = real.width < want.width - 40 || real.height < want.height - 40
@@ -601,20 +604,20 @@ final class Manager {
             guard wide || tall || small || astray else { misses[id] = nil; continue }
 
             var miss = misses[id].flatMap { $0.want == want && now - $0.last < 10 ? $0 : nil } ?? Miss(want: want)
+            // Asked again after 0.2, 0.4 and 0.8 seconds, then left alone for a while: some apps will always fight back.
+            let wait = miss.count == 0 ? 0 : miss.last + 0.2 * pow(2, Double(miss.count - 1)) - now
+            guard wait < 0.02 else { next = min(next ?? .infinity, wait); continue }
             // Never seen any smaller, so this is its minimum. Otherwise it only counts once asking has got us nowhere.
             let gaveUp = miss.count >= 4, refused = miss.count >= 3
             if wide, refused || real.width <= seen.width + 1 && miss.count > 0 { minWidths[id] = real.width }
-            if tall, refused { minHeights[id] = real.height }
+            // A wrong height breaks up a stack, so slow apps get one more try.
+            if tall, refused || real.height <= seen.height + 1 && miss.count > 1 { minHeights[id] = real.height }
             // A slow app looks just like one that can't grow, so this always takes the full three tries.
             if refused, real.width < want.width - 40 { maxWidths[id] = real.width }
             guard !gaveUp else { continue }
-            // Asked again after 0.2, 0.4, 0.8 and 1.6 seconds, then left alone for a while: some apps will always fight back.
-            let pause = 0.2 * pow(2, Double(miss.count))
-            if miss.count == 0 || now - miss.last >= pause * 0.9 {
-                miss.count += 1
-                miss.last = now
-                placed[id] = nil
-            }
+            miss.count += 1
+            miss.last = now
+            placed[id] = nil
             misses[id] = miss
             next = min(next ?? .infinity, 0.2 * pow(2, Double(miss.count - 1)))
         }
