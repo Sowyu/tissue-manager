@@ -7,7 +7,6 @@ struct ShortcutField: View {
     let prefs: Preferences
     @Binding var recording: Command?
 
-    @State private var monitor: Any?
     @State private var hovering = false
 
     private var shortcut: Shortcut? { prefs.settings.shortcuts[command.id] }
@@ -27,8 +26,6 @@ struct ShortcutField: View {
                 .accessibilityLabel("\(command.title): \(shortcut?.caps.joined(separator: " ") ?? "none")")
         }
         .onHover { hovering = $0 }
-        .onChange(of: isRecording) { isRecording ? listen() : stop() }
-        .onDisappear { if isRecording { recording = nil }; stop() }
     }
 
     @ViewBuilder private var label: some View {
@@ -43,10 +40,27 @@ struct ShortcutField: View {
         }
     }
 
+}
+
+/// Listens for the new keys of whichever shortcut is being recorded. One for the whole page, so going straight from one
+/// field to the next never turns the old shortcuts back on in between.
+struct ShortcutRecorder: ViewModifier {
+    let prefs: Preferences
+    @Binding var recording: Command?
+    @State private var monitor: Any?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: recording) { recording == nil ? stop() : listen() }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in recording = nil }
+            .onDisappear { recording = nil; stop() }
+    }
+
     private func listen() {
-        Hotkeys.clear()
+        guard monitor == nil else { return }
+        Hotkeys.pause()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            record(event)
+            if let recording { record(event, for: recording) }
             return nil
         }
     }
@@ -55,10 +69,10 @@ struct ShortcutField: View {
         guard let monitor else { return }
         NSEvent.removeMonitor(monitor)
         self.monitor = nil
-        prefs.taken = Hotkeys.register(prefs.settings)
+        prefs.taken = Hotkeys.resume(prefs.settings)
     }
 
-    private func record(_ event: NSEvent) {
+    private func record(_ event: NSEvent, for command: Command) {
         let key = Int(event.keyCode)
         let flags: [(NSEvent.ModifierFlags, Int)] = [(.command, cmdKey), (.option, optionKey), (.control, controlKey), (.shift, shiftKey)]
         let modifiers = flags.reduce(0) { event.modifierFlags.contains($1.0) ? $0 | $1.1 : $0 }

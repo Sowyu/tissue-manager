@@ -70,12 +70,17 @@ struct SliderRow: View {
     let range: ClosedRange<Double>
     let step: Double
     let format: (Double) -> String
+    /// Off for changes that can't be taken back by sliding on: then only where the slider is let go counts.
+    let live: Bool
+    @State private var draft: Double?
+    @State private var sliding = false
 
-    init(_ title: String, value: Binding<Double>, in range: ClosedRange<Double>, step: Double, format: @escaping (Double) -> String) {
+    init(_ title: String, value: Binding<Double>, in range: ClosedRange<Double>, step: Double, live: Bool = true, format: @escaping (Double) -> String) {
         self.title = title
         _value = value
         self.range = range
         self.step = step
+        self.live = live
         self.format = format
     }
 
@@ -84,7 +89,7 @@ struct SliderRow: View {
             HStack {
                 Text(title).font(.system(size: 14))
                 Spacer()
-                Text(format(value)).font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
+                Text(format(draft ?? value)).font(.system(size: 14)).monospacedDigit().foregroundStyle(.secondary)
             }
             slider.labelsHidden()
         }
@@ -94,10 +99,17 @@ struct SliderRow: View {
     /// The system draws a tick for every step, which past a couple of dozen is just a smudge.
     @ViewBuilder private var slider: some View {
         if (range.upperBound - range.lowerBound) / step <= 24 {
-            Slider(value: $value, in: range, step: step) { Text(title) }
+            Slider(value: shown, in: range, step: step) { Text(title) } onEditingChanged: { on in
+                sliding = on
+                if !on, let draft { value = draft; self.draft = nil }
+            }
         } else {
             Slider(value: Binding(get: { value }, set: { value = ($0 / step).rounded() * step }), in: range) { Text(title) }
         }
+    }
+
+    private var shown: Binding<Double> {
+        Binding(get: { draft ?? value }, set: { if live || !sliding { value = $0 } else { draft = $0 } })
     }
 
     static func points(_ v: Double) -> String { v.formatted(.number.precision(.fractionLength(0...1))) + " pt" }

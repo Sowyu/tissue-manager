@@ -20,25 +20,36 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         terminate = source
 
         guard Trial.isOn || Placement.settle() else { return }
+        if !Trial.isOn { Placement.quitOthers() }
         begin(World.load())
     }
 
     private func begin(_ world: World?) {
+        let finished = Tour.isFinished
+        prefs.onChange = { [weak self] in self?.settingsChanged(from: $0) }
         addMenuBarItem()
         if !Trial.isOn, !Tour.isFinished || !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess() { showTour() }
         if !CGPreflightScreenCaptureAccess() { pollScreenRecording() }
         waitUntil({ AXIsProcessTrusted() }) { [self] in tourWindow?.tour.canMove = true }
-        // Nobody's windows should start moving while they're still in System Settings.
-        waitUntil({ [self] in AXIsProcessTrusted() && (tourWindow.map { $0.tour.page.rawValue > Tour.Page.permissions.rawValue } ?? true) }) { [self] in
+        // On the first run, nobody's windows should start moving while they're still in System Settings.
+        waitUntil({ [self] in AXIsProcessTrusted() && (finished || tourWindow.map { $0.tour.page.rawValue > Tour.Page.permissions.rawValue } ?? true) }) { [self] in
             manager.onChange = { [weak self] in self?.bar.update() }
             manager.onTrick = { [weak self] in self?.tourWindow?.tour.learn($0) }
-            prefs.onChange = { [weak self] in self?.settingsChanged(from: $0) }
+            manager.onLocked = { [weak self] in self?.lostAccess() }
             manager.start(restoring: world)
             Hotkeys.start { [weak self] in self?.manager.perform($0) }
             prefs.taken = Hotkeys.register(prefs.settings)
             bar.start()
             started = true
         }
+    }
+
+    /// Accessibility was switched off. Asks for it back, and starts afresh once it's there.
+    private func lostAccess() {
+        tourWindow?.close()
+        tourWindow = nil
+        showTour(at: .permissions)
+        waitUntil({ AXIsProcessTrusted() }) { relaunch() }
     }
 
     // MARK: Menu bar and settings
@@ -49,7 +60,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                update: { [weak self] in self?.checkForUpdates() })
         item.isVisible = prefs.settings.showsMenuBarIcon
         menuBarItem = item
-        NSApp.mainMenu = mainMenu
         updater.onChange = { [weak self] in self.map { $0.menuBarItem?.show($0.updater.state) } }
         if !Trial.isOn { updater.setAutomatic(prefs.settings.checksForUpdates) }
     }
@@ -80,6 +90,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// With a window open we're an ordinary app: in the Dock, in Cmd-Tab and in Force Quit, so there is always a way out.
     private func updatePresence() {
         let visible = tourWindow != nil || settingsWindow != nil
+        // Without a window of ours, Cmd-Q pressed in the overview or the terminal would find its way to this menu.
+        NSApp.mainMenu = visible ? mainMenu : nil
         NSApp.setActivationPolicy(visible ? .regular : .accessory)
         if visible { NSApp.activate() }
     }
@@ -89,26 +101,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if case .available = updater.state {} else { await updater.check() }
             switch updater.state {
             case let .available(release):
-                if ask("Version \(release.version) is out", "You have \(Updater.version). It takes a few seconds, and your windows stay arranged.", yes: "Update", no: "Not Now") {
+                if await ask("Version \(release.version) is out", "You have \(Updater.version). It takes a few seconds, and your windows stay arranged.", yes: "Update", no: "Not Now") {
                     await updater.install(release)
-                    if case let .failed(why) = updater.state { ask("Couldn't update", why, yes: "OK") }
+                    if case let .failed(why) = updater.state { await ask("Couldn't update", why, yes: "OK") }
                 }
-            case .upToDate: ask("You're up to date", "Tissue Manager \(Updater.version) is the latest version.", yes: "OK")
-            case let .failed(why): ask("Couldn't check for updates", why, yes: "OK")
+            case .upToDate: await ask("You're up to date", "Tissue Manager \(Updater.version) is the latest version.", yes: "OK")
+            case let .failed(why): await ask("Couldn't check for updates", why, yes: "OK")
             default: break
             }
         }
     }
 
     @discardableResult
-    private func ask(_ title: String, _ text: String, yes: String, no: String? = nil) -> Bool {
+    private func ask(_ title: String, _ text: String, yes: String, no: String? = nil) async -> Bool {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = text
         alert.addButton(withTitle: yes)
         if let no { alert.addButton(withTitle: no) }
         NSApp.activate()
-        return alert.runModal() == .alertFirstButtonReturn
+        // Run from the run loop rather than from here: a dialog inside a main queue job holds up every other one, and
+        // with them all swipes and windows.
+        return await withCheckedContinuation { answer in
+            RunLoop.main.perform { MainActor.assumeIsolated { answer.resume(returning: alert.runModal() == .alertFirstButtonReturn) } }
+        }
     }
 
     @objc private func showSettings() {
@@ -133,14 +149,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func settingsChanged(from old: Settings) {
         let new = prefs.settings
-        manager.settingsChanged(from: old)
+        if started { manager.settingsChanged(from: old) }
         menuBarItem?.isVisible = new.showsMenuBarIcon
         if new.checksForUpdates != old.checksForUpdates { updater.setAutomatic(new.checksForUpdates) }
-        if new.shortcuts != old.shortcuts || new.workspaceCount != old.workspaceCount { prefs.taken = Hotkeys.register(new) }
+        if started, new.shortcuts != old.shortcuts || new.workspaceCount != old.workspaceCount { prefs.taken = Hotkeys.register(new) }
     }
 
     /// Someone who finished the tour before but lost a permission goes straight to that page.
-    private func showTour() {
+    private func showTour(at page: Tour.Page? = nil) {
         if let tourWindow { return tourWindow.makeKeyAndOrderFront(nil) }
         let window = TourWindow { [weak self] in
             Tour.finish()
@@ -148,7 +164,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.tourWindow = nil
             self?.updatePresence()
         }
-        if Tour.isFinished { window.tour.page = started ? .welcome : .permissions }
+        if let page { window.tour.page = page } else if Tour.isFinished { window.tour.page = started ? .welcome : .permissions }
         tourWindow = window
         updatePresence()
         window.makeKeyAndOrderFront(nil)

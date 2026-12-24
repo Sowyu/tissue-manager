@@ -289,3 +289,41 @@ private func touches(_ n: Int, _ x: Double, _ y: Double) -> [SwipeRecognizer.Tou
     _ = r.feed(touches(3, 0.3, 0.5), at: 0.3)
     #expect(r.feed([], at: 0.31) == [.ended(velocity: 0)])
 }
+
+@Test func aHiddenStackComesBackInOrder() {
+    var w = world([1, 2, 3])
+    w.move(2, to: .stack(ws: 0, column: 0, row: 1), area: area)
+    let before = order(w)
+    for id: WindowID in [2, 1] { w.setAside(id, area: area) }
+    for id in [WindowID(1), 2].sorted(by: { w.returnOrder($0) < w.returnOrder($1) }) { _ = w.bringBack(id, focus: false, area: area) }
+    #expect(order(w) == before)
+}
+
+@Test func stackingAgainStillLeavesRoomForEveryone() {
+    var w = world([1, 2])
+    w.minHeights = [1: 700, 2: 700]
+    w.move(2, to: .stack(ws: 0, column: 0, row: 1), area: area)
+    #expect(w.stripFrames(0, area: area).values.allSatisfy { $0.maxY <= area.height })
+}
+
+@Test func aFloatingWindowCanBeDroppedOnAColumn() {
+    var w = world([1])
+    w.insert(9, workspace: 1, floats: true, focus: false, area: area)
+    w.move(9, to: .stack(ws: 0, column: 0, row: 0), area: area)
+    #expect(w.workspaces[0].floating == [9] && w.workspaces[1].isEmpty)
+}
+
+@Test func aDropOnAColumnThatIsGoneChangesNothing() {
+    var w = world([1, 2])
+    let before = w
+    w.move(1, to: .stack(ws: 0, column: 5, row: 0), area: area)
+    #expect(w == before)
+}
+
+@Test func swipingToAColumnWiderThanTheScreenFocusesIt() {
+    var w = world([1, 2])
+    w.minWidths[2] = area.width + 200
+    w.focus(1, area: area)
+    w.settleSwipe(projected: 5000, area: area)
+    #expect(w.focused == 2)
+}

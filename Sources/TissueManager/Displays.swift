@@ -20,11 +20,15 @@ struct Displays: Equatable {
     }
 
     /// Where a window waits out of sight. One pixel of it stays on the main display, because macOS drags windows that
-    /// are entirely outside back in, and the rest hangs over an edge no other display is on.
+    /// are entirely outside back in, and the rest hangs over the edge
+    /// where the least of it shows on another display.
     func park(_ window: CGRect) -> CGRect {
         let right = CGRect(origin: CGPoint(x: main.maxX - 1, y: window.minY), size: window.size)
         let left = CGRect(origin: CGPoint(x: main.minX + 1 - window.width, y: window.minY), size: window.size)
         let below = CGRect(origin: CGPoint(x: main.maxX - 1, y: main.maxY - 1), size: window.size)
-        return [right, left, below].first { spot in !others.contains { $0.intersects(spot) } } ?? right
+        func spill(_ spot: CGRect) -> CGFloat {
+            others.map { $0.intersection(spot) }.reduce(0) { $0 + $1.width * $1.height }
+        }
+        return [right, left, below].min { spill($0) < spill($1) }!
     }
 }

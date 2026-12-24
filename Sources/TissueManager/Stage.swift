@@ -6,19 +6,21 @@ import AppKit
 /// scene seen from a different spot.
 final class Stage: NSObject {
     let screen: NSScreen
-    /// What the Dock takes from each side.
+    /// What the Dock and the menu bar take from each side.
     private var dock: NSEdgeInsets
     /// Where tiled windows go.
     var area: CGRect { Stage.area(screen.frame.size, dock) }
 
     private static func area(_ size: CGSize, _ dock: NSEdgeInsets) -> CGRect {
-        CGRect(x: dock.left + Config.gap, y: Config.topGap, width: size.width - dock.left - dock.right - 2 * Config.gap,
-               height: size.height - dock.bottom - Config.topGap - Config.gap)
+        // The room at the top was chosen with one menu bar; another display, or showing a hidden one, can need more.
+        let top = dock.top > Config.topGap ? dock.top + Config.gap : Config.topGap
+        return CGRect(x: dock.left + Config.gap, y: top, width: size.width - dock.left - dock.right - 2 * Config.gap,
+                      height: size.height - dock.bottom - top - Config.gap)
     }
 
     private static func dock(on screen: NSScreen) -> NSEdgeInsets {
         let all = screen.frame, free = screen.visibleFrame
-        return NSEdgeInsets(top: 0, left: free.minX - all.minX, bottom: free.minY - all.minY, right: all.maxX - free.maxX)
+        return NSEdgeInsets(top: all.maxY - free.maxY, left: free.minX - all.minX, bottom: free.minY - all.minY, right: all.maxX - free.maxX)
     }
 
     /// Makes room for the Dock as it is now. False if nothing changed.
@@ -128,6 +130,7 @@ final class Stage: NSObject {
 
     /// Takes fresh pictures of `ids` and of the wallpaper, then calls back on the main thread with all of them.
     func photograph(_ ids: Set<WindowID>, then done: @escaping ([WindowID: Snapshot]) -> Void) {
+        idle?.cancel()
         let group = DispatchGroup(), lock = NSLock()
         var images: [WindowID: Snapshot] = [:]
         for id in ids {
@@ -139,7 +142,8 @@ final class Stage: NSObject {
         if CACurrentMediaTime() - wallpaperTakenAt > 30 {
             wallpaperTakenAt = CACurrentMediaTime()
             let blur = Config.now.overviewBlur
-            camera.async(group: group) {
+            // With an older picture to show meanwhile, nothing waits for the new one.
+            camera.async(group: wallpaper.contents == nil ? group : nil) {
                 let image = Stage.photographWallpaper(size: self.screen.frame.size, scale: self.screen.backingScaleFactor)
                 DispatchQueue.main.async { withoutAnimation { self.wallpaper.contents = image } }
                 // Only the overview shows the blurred one, so nothing waits for it.
@@ -155,10 +159,14 @@ final class Stage: NSObject {
     /// The wallpaper with the desktop icons on top, flattened.
     private static func photographWallpaper(size: CGSize, scale: CGFloat) -> CGImage? {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-        let desktop = CGWindowLevelForKey(.desktopIconWindow)
+        let desktop = CGWindowLevelForKey(.desktopIconWindow), main = CGRect(origin: .zero, size: size)
+        // By process, because its name is translated.
+        let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.processIdentifier
         let layers = list.reversed().filter {
-            guard let level = $0[kCGWindowLayer as String] as? Int32, level <= desktop else { return false }
-            return $0[kCGWindowName as String] as? String == "Wallpaper" || $0[kCGWindowOwnerName as String] as? String == "Finder"
+            // Every display has a wallpaper of its own.
+            guard let level = $0[kCGWindowLayer as String] as? Int32, level <= desktop,
+                  let bounds = $0[kCGWindowBounds as String] as? NSDictionary, CGRect(dictionaryRepresentation: bounds) == main else { return false }
+            return $0[kCGWindowName as String] as? String == "Wallpaper" || $0[kCGWindowOwnerPID as String] as? pid_t == finder
         }
         let images = layers.compactMap { ($0[kCGWindowNumber as String] as? WindowID).flatMap { SkyLight.capture($0) } }
         guard images.count > 1 else { return images.first }
@@ -172,8 +180,9 @@ final class Stage: NSObject {
 
     /// A heavy blur has no fine detail left, so an eighth of the size looks the same at 1/64 of the memory.
     private static func blur(_ image: CGImage, strength: Double) -> CGImage? {
-        guard strength > 0 else { return nil }
-        let small = CIImage(cgImage: image).transformed(by: CGAffineTransform(scaleX: 0.125, y: 0.125))
+        // Shrunk before Core Image sees it: it keeps a full-size copy of whatever it is given, long after we're done.
+        guard strength > 0, let little = image.halved()?.halved()?.halved() else { return nil }
+        let small = CIImage(cgImage: little)
         let soft = small.clampedToExtent().applyingGaussianBlur(sigma: 14 * strength)
         return CIContext(options: [.cacheIntermediates: false]).createCGImage(soft, from: small.extent.integral)
     }
@@ -291,6 +300,7 @@ final class Stage: NSObject {
             overview = Overview(next, area: area)
             for card in cards.values { card.from = card.spot }
             sync(floats: floats, sizes: sizes)
+            keepDragValid()
             let rearranged = cards.values.contains { $0.from != $0.to } || oldSlots != overview.slots
             if rearranged { morph.jump(to: 0); morph.go(to: 1, at: now) } else { morph.jump(to: 1) }
 
@@ -568,6 +578,17 @@ final class Stage: NSObject {
         run()
     }
 
+    /// The layout changed under a drag: its window may be gone, or its landing spot somewhere else.
+    private func keepDragValid() {
+        guard let d = drag else { return }
+        if cards[d.card.id] !== d.card {
+            marker.isHidden = true
+            drag = nil
+        } else if d.lifted {
+            aim()
+        }
+    }
+
     /// Works out where the dragged window would land, and marks it.
     private func aim() {
         guard let p = drag?.pointer else { return }
@@ -650,6 +671,8 @@ private final class StagePanel: NSPanel {
 
     override var canBecomeKey: Bool { takesKeys }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+    /// Cmd-Q here means some window, never us.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool { event.modifierFlags.contains(.command) }
 
     /// Only the overview takes the mouse and keyboard; during a swipe clicks go straight through.
     func accepts(input: Bool) {

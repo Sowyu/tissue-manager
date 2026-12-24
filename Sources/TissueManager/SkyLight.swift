@@ -59,7 +59,10 @@ enum SkyLight {
     static var inFullscreenSpace: Bool {
         let displays = SLSCopyManagedDisplaySpaces(connection)?.takeRetainedValue() as? [[String: Any]] ?? []
         let fullscreenType = 4
-        return (displays.first?["Current Space"] as? [String: Any])?["type"] as? Int == fullscreenType
+        // The main display isn't always listed first. "Main" is what it's called when all displays share their Spaces.
+        let id = CGDisplayCreateUUIDFromDisplayID(CGMainDisplayID())?.takeRetainedValue(), name = id.flatMap { CFUUIDCreateString(nil, $0) as String? }
+        let main = displays.first { [name, "Main"].contains($0["Display Identifier"] as? String) } ?? displays.first
+        return (main?["Current Space"] as? [String: Any])?["type"] as? Int == fullscreenType
     }
 
     // MARK: Watching a window move

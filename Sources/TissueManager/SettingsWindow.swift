@@ -201,7 +201,7 @@ private struct GeneralPage: View {
             SwitchRow(title: "Check automatically", text: "Once a day, on GitHub.", isOn: $settings.checksForUpdates)
         }
         SettingsCard(title: "Reset") {
-            Row(title: "Reset all settings", text: "Shortcuts and app rules too. Your windows stay where they are.") { Button("Reset…") { confirmsReset = true } }
+            Row(title: "Reset all settings", text: "Shortcuts and app rules too. Your windows stay open.") { Button("Reset…") { confirmsReset = true } }
             Row(title: "Quit Tissue Manager", text: "Every window comes back on screen.") { Button("Quit", action: quit) }
         }
         .confirmationDialog("Reset all settings?", isPresented: $confirmsReset) {
@@ -240,6 +240,7 @@ private struct ShortcutsPage: View {
             card("Windows", Command.windows)
             card("Workspaces", Command.workspaces(prefs.settings.workspaceCount))
         }
+        .modifier(ShortcutRecorder(prefs: prefs, recording: $recording))
     }
 
     private func card(_ title: String, _ commands: [Command]) -> some View {
@@ -269,7 +270,7 @@ private struct LayoutPage: View {
             }
         }
         SettingsCard(title: "Workspaces") {
-            SliderRow("Number of workspaces", value: count, in: 2...9, step: 1) { "\(Int($0))" }
+            SliderRow("Number of workspaces", value: count, in: 2...9, step: 1, live: false) { "\(Int($0))" }
             SwitchRow(title: "Loop around", text: "Going past the last workspace brings you back to the first.", isOn: $settings.wrapsWorkspaces)
         }
     }
@@ -322,7 +323,7 @@ private struct AppsPage: View {
     var body: some View {
         SettingsCard(title: "App rules") {
             ForEach($settings.rules) { $rule in
-                RuleRow(rule: $rule, workspaces: settings.workspaceCount) { settings.rules.removeAll { $0.id == rule.id } }
+                RuleRow(rule: $rule, workspaces: settings.workspaceCount) { rename(rule.id, to: $0) } remove: { settings.rules.removeAll { $0.id == rule.id } }
             }
             Row(title: "Add an app", text: "Choose where it opens, and whether it floats. Open windows follow too.") {
                 Menu("Add") {
@@ -344,6 +345,10 @@ private struct AppsPage: View {
             .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
     }
 
+    private func rename(_ id: UUID, to title: String) {
+        if let i = settings.rules.firstIndex(where: { $0.id == id }) { settings.rules[i].title = title }
+    }
+
     private func add(_ bundle: String) { settings.rules.append(.init(bundle: bundle)) }
 
     private func choose() {
@@ -358,15 +363,24 @@ private struct AppsPage: View {
 private struct RuleRow: View {
     @Binding var rule: Settings.Rule
     let workspaces: Int
+    let rename: (String) -> Void
     let remove: () -> Void
+    /// Applied once it's typed out: a rule for "G" would move half your windows on the way to "GitHub".
+    @State private var title = ""
+    @FocusState private var typing: Bool
 
     var body: some View {
         HStack(spacing: 11) {
             Image(nsImage: icon).resizable().frame(width: 26, height: 26)
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).font(.system(size: 14)).lineLimit(1)
-                TextField("Title contains", text: $rule.title, prompt: Text("Any title")).labelsHidden().textFieldStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary)
+                TextField("Title contains", text: $title, prompt: Text("Any title")).labelsHidden().textFieldStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary)
                     .help("Only windows whose title contains this")
+                    .focused($typing)
+                    .onAppear { title = rule.title }
+                    .onSubmit { rename(title) }
+                    .onChange(of: typing) { if !typing { rename(title) } }
+                    .onDisappear { rename(title) }
             }
             Spacer(minLength: 0)
             Picker("Mode", selection: $rule.floats) {

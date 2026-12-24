@@ -5,7 +5,7 @@ import AppKit
 @MainActor
 final class SideBySide: NSObject {
     private nonisolated static let gap: CGFloat = 16, margin: CGFloat = 10
-    private let tour: NSWindow
+    private weak var tour: NSWindow?
     private var link: CADisplayLink?
     private var search: Timer?
     private var began: CFTimeInterval = 0
@@ -30,7 +30,7 @@ final class SideBySide: NSObject {
     /// False if System Settings has no window yet.
     @discardableResult
     func arrange() -> Bool {
-        guard let (pid, settings) = SideBySide.settingsWindow(), let screen = tour.screen ?? NSScreen.main, let top = NSScreen.screens.first?.frame.maxY else { return false }
+        guard let tour, let (pid, settings) = SideBySide.settingsWindow(), let screen = tour.screen ?? NSScreen.main, let top = NSScreen.screens.first?.frame.maxY else { return false }
         func flip(_ r: CGRect) -> CGRect { CGRect(x: r.minX, y: top - r.maxY, width: r.width, height: r.height) }
         let window = AXIsProcessTrusted() ? AXUIElementCreateApplication(pid).element(kAXFocusedWindowAttribute) ?? AXUIElementCreateApplication(pid).element(kAXMainWindowAttribute) : nil
         let places = SideBySide.places(settings: settings, movable: window != nil, tour: tour.frame.size, room: flip(screen.visibleFrame))
@@ -45,6 +45,7 @@ final class SideBySide: NSObject {
     }
 
     @objc private func step(_ link: CADisplayLink) {
+        guard let tour else { return link.invalidate() }
         // The same bounceless curve as the windows themselves, slowed down enough to enjoy.
         let t = (link.targetTimestamp - began) * 9, progress = t > 9 ? 1 : 1 - (1 + t) * exp(-t)
         func between(_ a: CGPoint, _ b: CGPoint) -> CGPoint { CGPoint(x: mix(a.x, b.x, progress).rounded(), y: mix(a.y, b.y, progress).rounded()) }

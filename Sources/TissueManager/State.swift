@@ -17,10 +17,17 @@ extension World {
         if atOnce { disk.sync(execute: work) } else { disk.asyncAfter(deadline: .now() + 1, execute: work) }
     }
 
+    private static var bootTime: Date {
+        var time = timeval(), size = MemoryLayout<timeval>.size
+        return sysctlbyname("kern.boottime", &time, &size, nil, 0) == 0 ? Date(timeIntervalSince1970: Double(time.tv_sec)) : .distantPast
+    }
+
     private static var pending: DispatchWorkItem?
 
     static func load() -> World? {
-        guard !Trial.isOn, let data = try? Data(contentsOf: file), let world = try? JSONDecoder().decode(World.self, from: data),
+        // Window ids start over when the Mac does, so an arrangement from before then is about other windows.
+        guard !Trial.isOn, let saved = try? FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date, saved > bootTime,
+              let data = try? Data(contentsOf: file), let world = try? JSONDecoder().decode(World.self, from: data),
               !world.workspaces.isEmpty else { return nil }
         return world
     }

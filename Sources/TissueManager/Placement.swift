@@ -20,6 +20,7 @@ enum Placement {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
         guard alert.runModal() == .alertFirstButtonReturn else { NSApp.terminate(nil); return false }
+        quitOthers()
         do { relaunch(as: try move(source)) } catch {
             let failed = NSAlert()
             failed.messageText = "Couldn't move it"
@@ -28,6 +29,17 @@ enum Placement {
             NSApp.terminate(nil)
         }
         return false
+    }
+
+    /// Two of us would fight over the same windows. The one just opened stays: it's what you asked for, and usually newer.
+    static func quitOthers() {
+        guard let id = Bundle.main.bundleIdentifier else { return }
+        for other in NSRunningApplication.runningApplications(withBundleIdentifier: id) where other.processIdentifier != getpid() {
+            other.terminate()
+            // It brings its windows back on screen first, which takes a moment.
+            for _ in 0..<60 where kill(other.processIdentifier, 0) == 0 { usleep(50_000) }
+            if kill(other.processIdentifier, 0) == 0 { other.forceTerminate() }
+        }
     }
 
     private static func move(_ source: URL) throws -> URL {

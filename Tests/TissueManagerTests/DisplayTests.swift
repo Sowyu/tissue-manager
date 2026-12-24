@@ -21,3 +21,9 @@ private func parked(_ others: CGRect...) -> CGRect { Displays(main: main, others
     // Hanging off an edge with no display there is still ours.
     #expect(!d.isElsewhere(window.offsetBy(dx: -1500, dy: 0)))
 }
+
+@Test func betweenTwoLevelDisplaysHiddenWindowsGoBelow() {
+    let right = main.offsetBy(dx: 1800, dy: 0), left = main.offsetBy(dx: -1800, dy: 0)
+    let spot = parked(left, right).intersection(right)
+    #expect(spot.height <= 1)
+}

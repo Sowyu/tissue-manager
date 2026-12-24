@@ -14,6 +14,8 @@ final class Trackpad {
         let stop: @convention(c) (Device) -> Int32
         let register: @convention(c) (Device, Callback) -> Void
         let unregister: @convention(c) (Device, Callback) -> Void
+        /// Width and height, in hundredths of a millimetre.
+        let measure: (@convention(c) (Device, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<Int32>) -> Int32)?
 
         init?() {
             guard let lib = dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_LAZY),
@@ -24,6 +26,7 @@ final class Trackpad {
             self.start = unsafeBitCast(start, to: (@convention(c) (Device, Int32) -> Int32).self)
             self.stop = unsafeBitCast(stop, to: (@convention(c) (Device) -> Int32).self)
             self.register = unsafeBitCast(register, to: (@convention(c) (Device, Callback) -> Void).self)
+            measure = dlsym(lib, "MTDeviceGetSensorSurfaceDimensions").map { unsafeBitCast($0, to: (@convention(c) (Device, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<Int32>) -> Int32).self) }
             self.unregister = unsafeBitCast(unregister, to: (@convention(c) (Device, Callback) -> Void).self)
         }
     }
@@ -78,7 +81,18 @@ final class Trackpad {
         giveUp()
         lock.withLock { recognizers = [:] }
         devices = api.list()?.takeRetainedValue()
-        each(devices) { api.register($0, Trackpad.contact); _ = api.start($0, 0) }
+        each(devices) {
+            guard !isMouse($0) else { return }
+            api.register($0, Trackpad.contact)
+            _ = api.start($0, 0)
+        }
+    }
+
+    /// A Magic Mouse reports touches too, but its surface is longer than it is wide, as no trackpad's is.
+    private func isMouse(_ device: Device) -> Bool {
+        var width: Int32 = 0, height: Int32 = 0
+        guard let measure = api?.measure, measure(device, &width, &height) == 0 else { return false }
+        return width < height
     }
 
     private func each(_ list: CFArray?, _ body: (Device) -> Void) {

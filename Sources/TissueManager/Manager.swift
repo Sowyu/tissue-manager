@@ -38,6 +38,8 @@ final class Manager {
     var onChange: () -> Void = {}
     /// Something the tour teaches was just done.
     var onTrick: (Tour.Trick) -> Void = { _ in }
+    /// Accessibility was switched off.
+    var onLocked: () -> Void = {}
 
     private(set) var world = World()
     private(set) var windows: [WindowID: Managed] = [:] {
@@ -71,7 +73,11 @@ final class Manager {
     private var outside = false
 
     private struct Miss { let want: CGRect; var count = 0; var last = 0.0 }
-    private var placing = 0 { didSet { stage.holds = placing > 0 } }
+    /// How many requests each app is still working on.
+    private var placing: [pid_t: Int] = [:] { didSet { stage.holds = !placing.isEmpty } }
+    /// Accessibility was switched off while we were running.
+    private var locked = false
+    private var quits: NSKeyValueObservation?
     /// The stage is waiting for its first pictures; whatever happens meanwhile runs right after it goes up.
     private var raising = false
     private var waiting: [() -> Void] = []
@@ -107,6 +113,7 @@ final class Manager {
         world.maxWidths = nil
         world.minHeights = nil
         world.setCount(Config.workspaceCount, area: area)
+        world.refit(area: area)
         suspended = SkyLight.inFullscreenSpace
         SkyLight.startWatching { [weak self] id in self?.moved(id) }
         watchWorkspace()
@@ -120,7 +127,7 @@ final class Manager {
         // After a drag or a resize by hand, put tiled windows back in line. Also catches closes an app never reported.
         NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in self?.mouseReleased() }
         // Windows saved last time but gone since are dropped once every app has had a chance to answer.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.dropMissing() }
+        dropMissingSoon()
     }
 
     /// Brings every window back on screen so nothing is stranded when we quit.
@@ -161,14 +168,39 @@ final class Manager {
         on(NSWorkspace.didTerminateApplicationNotification) { [weak self] in if let app = $0 { self?.remove(app.processIdentifier) } }
         on(NSWorkspace.didActivateApplicationNotification) { [weak self] in
             guard let self, let app = $0 else { return }
+            guard AXIsProcessTrusted() else { return self.lock() }
             if self.apps[app.processIdentifier] == nil { self.add(app) }
-            if self.overviewOpen { self.leavingFor = app.processIdentifier }
+            if self.overviewOpen { self.leave(for: app.processIdentifier) }
             self.apps[app.processIdentifier]?.refresh()
             self.apps[app.processIdentifier]?.readFocus()
+        }
+        // Menu bar apps quit without a notification.
+        quits = NSWorkspace.shared.observe(\.runningApplications, options: .old) { [weak self] _, change in
+            guard change.kind == .removal, let gone = change.oldValue?.map(\.processIdentifier) else { return }
+            DispatchQueue.main.async { gone.forEach { self?.remove($0) } }
         }
         on(NSWorkspace.activeSpaceDidChangeNotification) { [weak self] _ in self?.spaceChanged() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.screenChanged() }
+        }
+    }
+
+    /// Without Accessibility no window would move, and every refusal would look like a size limit.
+    private func lock() {
+        guard !locked else { return }
+        locked = true
+        World.save(world, atOnce: true)
+        spaceChanged()
+        onLocked()
+    }
+
+    /// Someone switched to another app from the overview. Its window closes the overview as it reports in; an app
+    /// without one we know can't, and has the keyboard already.
+    private func leave(for pid: pid_t) {
+        leavingFor = pid
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, self.leavingFor == pid, self.overviewOpen else { return }
+            self.setOverview(false, focuses: false)
         }
     }
 
@@ -181,7 +213,7 @@ final class Manager {
         app.onWindows = { [weak self, unowned app] in self?.update(app, $0) }
         app.onClosed = { [weak self] in self?.closed($0) }
         app.onAway = { [weak self] in self?.forget($0, forNow: true) }
-        app.onFocus = { [weak self] in self?.focusReported($0) }
+        app.onFocus = { [weak self, unowned app] in self?.focusReported($0, by: app.pid) }
         apps[pid] = app
         app.refresh(retries: 20)
     }
@@ -189,13 +221,12 @@ final class Manager {
     private func remove(_ pid: pid_t) {
         guard let app = apps.removeValue(forKey: pid) else { return }
         app.stop()
-        away = away.filter { $0.value.window.app !== app }
-        let gone = windows.filter { $0.value.app === app }.map(\.key)
+        let gone = windows.filter { $0.value.app === app }.map(\.key) + away.filter { $0.value.window.app === app }.map(\.key)
         forget(gone)
     }
 
     private func spaceChanged() {
-        suspended = SkyLight.inFullscreenSpace
+        suspended = locked || SkyLight.inFullscreenSpace
         if suspended {
             border.show(on: nil)
             // The end of a swipe in progress won't be heard.
@@ -205,6 +236,7 @@ final class Manager {
             return
         }
         apps.values.forEach { $0.refresh() }
+        dropMissingSoon()
         // Whatever changed meanwhile was only written down.
         arrange()
         checkSoon()
@@ -217,10 +249,14 @@ final class Manager {
         let before = displays
         displays = .current
         if terminalExists { terminal.refit(on: screen) }
-        if screen.frame != stage.screen.frame { return rebuildStage(on: screen) }
+        if screen.frame != stage.screen.frame {
+            rebuildStage(on: screen)
+            pullFloatsIn()
+            return arrange()
+        }
         // The Dock or the menu bar changed size, or came or went.
         if stage.fitAround(screen) {
-            for w in world.workspaces.indices { world.reveal(w, area: area) }
+            world.refit(area: area)
             arrange()
         }
         guard displays != before else { return }
@@ -238,8 +274,18 @@ final class Manager {
         stage = Stage(screen: screen)
         wireStage()
         placed = [:]
-        for w in world.workspaces.indices { world.reveal(w, area: area) }
+        world.refit(area: area)
         arrange()
+    }
+
+    /// Floating windows keep to the display there is now.
+    private func pullFloatsIn() {
+        func fit(_ f: CGRect) -> CGRect {
+            let size = CGSize(width: min(f.width, area.width), height: min(f.height, area.height))
+            return CGRect(x: min(max(f.minX, area.minX), area.maxX - size.width), y: min(max(f.minY, area.minY), area.maxY - size.height), width: size.width, height: size.height)
+        }
+        for id in windows.keys { windows[id]!.floatFrame = fit(windows[id]!.floatFrame) }
+        for id in away.keys { away[id]!.window.floatFrame = fit(away[id]!.window.floatFrame) }
     }
 
     // MARK: Settings
@@ -261,7 +307,7 @@ final class Manager {
             arrangeScheduled = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [self] in
                 arrangeScheduled = false
-                for w in world.workspaces.indices { world.reveal(w, area: area) }
+                world.refit(area: area)
                 arrange()
             }
         }
@@ -339,7 +385,12 @@ final class Manager {
             windows[info.id] = Managed(app: app, title: info.title, floatFrame: away.removeValue(forKey: info.id)?.window.floatFrame ?? info.frame)
             placed[info.id] = info.frame
             // Restored from last time: it already has its place.
-            if world.place(of: info.id) != nil { arrange(); continue }
+            if world.place(of: info.id) != nil {
+                arrange()
+                updateBorder()
+                onChange()
+                continue
+            }
             let rule = rule(for: app, title: info.title)
             let floats = rule?.floats ?? !info.tiles
             let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.pid
@@ -351,8 +402,12 @@ final class Manager {
     private func closed(_ id: WindowID) { forget([id]) }
 
     private func forget(_ ids: [WindowID], forNow: Bool = false) {
-        if !forNow { ids.forEach { away[$0] = nil } }
         let known = ids.filter { windows[$0] != nil }
+        if !forNow {
+            ids.forEach { away[$0] = nil }
+            // Closed while it was away: nothing to see, but its spot isn't needed any more.
+            ids.filter { windows[$0] == nil && world.place(of: $0) == nil }.forEach { world.forget($0, area: area) }
+        }
         guard !known.isEmpty else { return }
         if forNow { known.forEach { away[$0] = (windows[$0]!, placed[$0]) } }
         known.forEach { windows[$0] = nil; placed[$0] = nil; taken[$0] = nil; smallest[$0] = nil; misses[$0] = nil }
@@ -363,15 +418,29 @@ final class Manager {
         change(focuses: !outside && !suspended) { world in order.forEach { forNow ? world.setAside($0, area: area) : world.forget($0, area: area) } }
     }
 
-    private func dropMissing() {
+    private func dropMissingSoon() {
+        for (wait, patient) in [(3.0, true), (15, false)] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.dropMissing(patient: patient) }
+        }
+    }
+
+    /// Clears out windows nobody reported. `patient` leaves out those still on screen, whose app may just be busy.
+    private func dropMissing(patient: Bool) {
         guard !suspended else { return }
-        let alive = Set((CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? [])
-            .compactMap { $0[kCGWindowNumber as String] as? WindowID })
+        var alive: Set<WindowID> = [], onScreen: Set<WindowID> = []
+        for window in CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? [] {
+            guard let id = window[kCGWindowNumber as String] as? WindowID else { continue }
+            alive.insert(id)
+            if window[kCGWindowIsOnscreen as String] as? Bool == true { onScreen.insert(id) }
+        }
         forget(windows.keys.filter { !alive.contains($0) })
-        let strangers = world.workspaces.flatMap(\.windows).filter { windows[$0] == nil }
+        let strangers = world.workspaces.flatMap(\.windows).filter { windows[$0] == nil && !(patient && onScreen.contains($0)) }
         guard !strangers.isEmpty else { return }
-        let area = area
-        change { world in strangers.forEach { world.forget($0, area: area) } }
+        let area = area, hidden = alive.subtracting(onScreen)
+        change(focuses: false) { world in
+            // Hidden or minimised ones may still come back.
+            strangers.reversed().forEach { hidden.contains($0) ? world.setAside($0, area: area) : world.forget($0, area: area) }
+        }
     }
 
     // MARK: Changing the layout
@@ -441,13 +510,16 @@ final class Manager {
     // MARK: Placing real windows
 
     /// Where every window goes.
-    private func frames(_ world: World) -> [WindowID: CGRect] {
+    private func frames(_ world: World, parksSpill: Bool = true) -> [WindowID: CGRect] {
         var out: [WindowID: CGRect] = [:]
         for w in world.workspaces.indices {
             let ws = world.workspaces[w]
             for (id, strip) in world.stripFrames(w, area: area) {
                 var f = strip.offsetBy(dx: area.minX - ws.viewX, dy: area.minY)
-                if w != world.active || f.maxX <= 1 || f.minX >= displays.main.width - 1 { f = displays.park(f) }
+                if w != world.active || f.maxX <= 1 || f.minX >= displays.main.width - 1 || (parksSpill && displays.isElsewhere(f)) {
+                    // One that lies mostly on the next display would be shown there instead of here.
+                    f = displays.park(f)
+                }
                 out[id] = f
             }
             for id in ws.floating {
@@ -461,7 +533,7 @@ final class Manager {
 
     private func visible(_ world: World) -> [WindowID: CGRect] {
         let width = stage.screen.frame.width
-        return frames(world).filter { $0.value.maxX > 1 && $0.value.minX < width - 1 && $0.value.minY < displays.main.maxY - 1 }
+        return frames(world, parksSpill: false).filter { $0.value.maxX > 1 && $0.value.minX < width - 1 && $0.value.minY < displays.main.maxY - 1 }
     }
 
     private func arrange() {
@@ -475,15 +547,15 @@ final class Manager {
             work[window.app.pid, default: []].append((id, frame, resizes))
         }
         for (pid, frames) in work {
-            placing += 1
+            placing[pid, default: 0] += 1
             let resized = Set(frames.filter(\.resizes).map(\.id))
             apps[pid]?.place(frames, sized: { [weak self] sizes in self?.taken.merge(sizes) { $1 } },
-                             finished: { [weak self] in DispatchQueue.main.async { self?.placementFinished(resized) } })
+                             finished: { [weak self] in DispatchQueue.main.async { self?.placementFinished(resized, by: pid) } })
         }
     }
 
-    private func placementFinished(_ resized: Set<WindowID>) {
-        placing -= 1
+    private func placementFinished(_ resized: Set<WindowID>, by pid: pid_t) {
+        placing[pid] = placing[pid].flatMap { $0 > 1 ? $0 - 1 : nil }
         // The real window has its new size; show it as soon as the app has drawn itself, which takes a moment.
         if stage.isUp, !overviewOpen {
             let shown = resized.intersection(visible(world).keys)
@@ -494,10 +566,8 @@ final class Manager {
                 }
             }
         }
-        if placing == 0 {
-            border.follow()
-            checkSoon()
-        }
+        border.follow()
+        checkSoon()
     }
 
     /// Compares the real windows with the layout, a moment after anything moved. Apps resize late, miss a request while
@@ -513,10 +583,12 @@ final class Manager {
     private func checkPlaces() {
         guard !suspended, !overviewOpen else { return }
         // Mid-drag, or still placing: look again afterwards.
-        guard placing == 0, gesture == nil, NSEvent.pressedMouseButtons == 0 else { return checkSoon() }
+        guard gesture == nil, NSEvent.pressedMouseButtons == 0 else { return checkSoon() }
         let now = CACurrentMediaTime()
         var next: Double?, minWidths: [WindowID: CGFloat] = [:], minHeights: [WindowID: CGFloat] = [:], maxWidths: [WindowID: CGFloat] = [:]
         for (id, want) in placed where isTiled(id) {
+            // An app that is still busy with its last request is asked again later, without holding up the others.
+            if let app = windows[id]?.app.pid, placing[app] != nil { next = min(next ?? .infinity, 0.2); continue }
             // A window as big as the screen is on its way in or out of fullscreen.
             guard let real = SkyLight.bounds(id), real.size != stage.screen.frame.size else { continue }
             taken[id] = real.size
@@ -552,8 +624,7 @@ final class Manager {
                 world.minWidths.merge(minWidths) { $1 }
                 world.maxWidths = (world.maxWidths ?? [:]).merging(maxWidths) { $1 }
                 world.minHeights = (world.minHeights ?? [:]).merging(minHeights) { $1 }
-                world.splitCrowdedStacks(area: area)
-                for w in world.workspaces.indices { world.reveal(w, area: area) }
+                world.refit(area: area)
             }
         }
         arrange()
@@ -566,7 +637,7 @@ final class Manager {
         guard placed[id] != nil else { return }
         if isTiled(id) { return checkSoon() }
         // A floating window that grew or shrank by itself.
-        guard placing == 0, !stage.isUp, !suspended, world.workspace(of: id) == world.active, let now = SkyLight.bounds(id),
+        guard let app = windows[id]?.app.pid, placing[app] == nil, !stage.isUp, !suspended, world.workspace(of: id) == world.active, let now = SkyLight.bounds(id),
               now.size != placed[id]?.size, !isParked(now), !displays.isElsewhere(now) else { return }
         windows[id]?.floatFrame = now
         placed[id] = now
@@ -618,7 +689,9 @@ final class Manager {
         }
     }
 
-    private func focusReported(_ id: WindowID) {
+    private func focusReported(_ id: WindowID, by pid: pid_t) {
+        // Apps in the background have a focused window too. Only the one in front has the keyboard.
+        guard pid == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
         outside = windows[id] == nil
         if overviewOpen, let window = windows[id], window.app.pid == leavingFor {
             leavingFor = nil
@@ -706,9 +779,9 @@ final class Manager {
         }
     }
 
-    private func setOverview(_ open: Bool, velocity: Double? = nil) {
+    private func setOverview(_ open: Bool, velocity: Double? = nil, focuses: Bool = true) {
         guard !suspended, hasPictures else { return }
-        if raising { waiting.append { [weak self] in self?.setOverview(open, velocity: velocity) }; return }
+        if raising { waiting.append { [weak self] in self?.setOverview(open, velocity: velocity, focuses: focuses) }; return }
         let settle = { [weak self] in
             guard let self else { return }
             self.overviewOpen = open
@@ -721,7 +794,7 @@ final class Manager {
                 // Fresh ones: the pictures from before it opened may be minutes old.
                 self.stage.addPictures(of: Set(self.visible(self.world).keys), full: true)
                 self.arrange()
-                self.focusWindow()
+                if focuses { self.focusWindow() }
                 self.updateBorder()
             }
         }

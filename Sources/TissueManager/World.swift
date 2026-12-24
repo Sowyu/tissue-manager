@@ -42,7 +42,11 @@ struct World: Codable, Equatable {
     /// Where hidden, minimised and fullscreen windows were, for when they come back.
     private var away: [WindowID: Spot]?
 
-    private struct Spot: Codable, Equatable { let workspace, column: Int; let width: CGFloat?; let order: Int }
+    private struct Spot: Codable, Equatable {
+        let workspace, column: Int; let width: CGFloat?; let order: Int
+        /// Its place in a stack, and who it shared that with.
+        var row: Int?, mates: [WindowID]?
+    }
 
     var focused: WindowID? { workspaces[active].focused }
 
@@ -76,6 +80,8 @@ struct World: Codable, Equatable {
             workspaces[w].floating.append(id)
         } else {
             let at = workspaces[w].columns.isEmpty ? 0 : workspaces[w].focusedColumn + 1
+            // Alone until now, a floating window had the focus without being told so.
+            if !focus, at == 0, workspaces[w].floatingFocus == nil { workspaces[w].floatingFocus = workspaces[w].floating.last }
             workspaces[w].columns.insert(Column(windows: [id]), at: at)
         }
         if focus { self.focus(id, area: area) }
@@ -89,7 +95,7 @@ struct World: Codable, Equatable {
         switch place {
         case let .floating(w):
             workspaces[w].floating.removeAll { $0 == id }
-            if workspaces[w].floatingFocus == id { workspaces[w].floatingFocus = nil }
+            if workspaces[w].floatingFocus == id { workspaces[w].floatingFocus = workspaces[w].columns.isEmpty ? workspaces[w].floating.last : nil }
         case let .tiled(w, c, r):
             var ws = workspaces[w]
             width = ws.columns[c].width
@@ -109,9 +115,11 @@ struct World: Codable, Equatable {
     /// Takes a window out for now, remembering its spot.
     mutating func setAside(_ id: WindowID, area: CGRect) {
         guard let place = place(of: id) else { return }
+        var mates: [WindowID] = []
+        if case let .tiled(w, c, _) = place { mates = workspaces[w].columns[c].windows.filter { $0 != id } }
         let width = remove(id, area: area), order = (away?.values.map(\.order).max() ?? 0) + 1
         let spot = switch place {
-        case let .tiled(w, c, _): Spot(workspace: w, column: c, width: width, order: order)
+        case let .tiled(w, c, r): Spot(workspace: w, column: c, width: width, order: order, row: r, mates: mates)
         case let .floating(w): Spot(workspace: w, column: 0, width: nil, order: order)
         }
         away = (away ?? [:]).merging([id: spot]) { $1 }
@@ -124,7 +132,12 @@ struct World: Codable, Equatable {
     mutating func bringBack(_ id: WindowID, focus: Bool, area: CGRect) -> Bool {
         guard place(of: id) == nil, let spot = away?.removeValue(forKey: id) else { return false }
         let w = min(spot.workspace, workspaces.count - 1)
-        if let width = spot.width {
+        if let mate = spot.mates?.first(where: { place(of: $0) != nil }), case let .tiled(w, c, _) = place(of: mate) {
+            let r = min(spot.row ?? 0, workspaces[w].columns[c].windows.count)
+            workspaces[w].columns[c].windows.insert(id, at: r)
+            if r <= workspaces[w].columns[c].focusedRow { workspaces[w].columns[c].focusedRow += 1 }
+            reveal(w, area: area)
+        } else if let width = spot.width {
             let c = min(spot.column, workspaces[w].columns.count)
             workspaces[w].columns.insert(Column(windows: [id], width: width), at: c)
             if workspaces[w].columns.count > 1, c <= workspaces[w].focusedColumn { workspaces[w].focusedColumn += 1 }
@@ -211,7 +224,7 @@ struct World: Codable, Equatable {
     mutating func setCount(_ n: Int, area: CGRect) {
         while workspaces.count < n { workspaces.append(Workspace()) }
         guard workspaces.count > n else { return }
-        let removed = workspaces[n...]
+        let removed = workspaces[n...], focused = focused
         workspaces.removeSubrange(n...)
         for ws in removed {
             workspaces[n - 1].columns += ws.columns
@@ -219,6 +232,7 @@ struct World: Codable, Equatable {
         }
         active = min(active, n - 1)
         reveal(n - 1, area: area)
+        if let focused { focus(focused, area: area) }
     }
 
     mutating func send(_ id: WindowID, to w: Int, area: CGRect) {
@@ -244,7 +258,8 @@ struct World: Codable, Equatable {
     /// Drops a dragged window. Indices refer to the layout as it was before the window was lifted out.
     mutating func move(_ id: WindowID, to drop: Drop, area: CGRect) {
         guard case let .tiled(w0, c0, r0) = place(of: id) else {
-            if case let .column(w, _) = drop { send(id, to: w, area: area) }
+            // Floating windows have no place in the strip, only a workspace.
+            switch drop { case let .column(w, _), let .stack(w, _, _): send(id, to: w, area: area) }
             return
         }
         let alone = workspaces[w0].columns[c0].windows.count == 1
@@ -255,6 +270,7 @@ struct World: Codable, Equatable {
             if w == w0, alone, index > c0 { index -= 1 }
             workspaces[w].columns.insert(Column(windows: [id], width: width), at: min(index, workspaces[w].columns.count))
         case .stack(let w, var c, var row):
+            guard workspaces[w].columns.indices.contains(c) else { return }
             if w == w0, c == c0, row == r0 || row == r0 + 1 { return }
             if w == w0, c == c0, row > r0 { row -= 1 }
             remove(id, area: area)
@@ -264,6 +280,7 @@ struct World: Codable, Equatable {
         let shown = active
         focus(id, area: area)
         active = shown
+        refit(area: area)
     }
 
     mutating func toggleFloating(_ id: WindowID, area: CGRect) {
@@ -373,7 +390,10 @@ struct World: Codable, Equatable {
             xs[$0] >= rest - 1 && xs[$0] + columnWidth(active, $0, area: area) <= rest + area.width + 1
         }
         let now = workspaces[active].focusedColumn
-        if let nearest = visible.min(by: { abs($0 - now) < abs($1 - now) }) {
+        // A column wider than the screen never fits; whichever fills most of the view counts then.
+        func shown(_ c: Int) -> CGFloat { min(xs[c] + columnWidth(active, c, area: area), rest + area.width) - max(xs[c], rest) }
+        let fullest = workspaces[active].columns.indices.max { shown($0) < shown($1) }
+        if let nearest = visible.min(by: { abs($0 - now) < abs($1 - now) }) ?? fullest {
             if nearest != now { workspaces[active].floatingFocus = nil }
             workspaces[active].focusedColumn = nearest
         }
@@ -391,6 +411,12 @@ struct World: Codable, Equatable {
         return least.indices.map { sharing.contains($0) ? room / CGFloat(sharing.count) : least[$0] }
     }
 
+    /// Makes the layout fit again after the space, or what windows need of it, changed.
+    mutating func refit(area: CGRect) {
+        splitCrowdedStacks(area: area)
+        for w in workspaces.indices { reveal(w, area: area) }
+    }
+
     /// Gives windows their own column when their stack is too short for everyone's minimum height.
     mutating func splitCrowdedStacks(area: CGRect) {
         for w in workspaces.indices {
@@ -400,6 +426,7 @@ struct World: Codable, Equatable {
                 let needed = column.windows.map { minHeights?[$0] ?? 0 }.reduce(0, +) + Config.gap * CGFloat(column.windows.count - 1)
                 guard column.windows.count > 1, needed > area.height else { c += 1; continue }
                 let focused = column.focused, moved = workspaces[w].columns[c].windows.removeLast()
+                workspaces[w].columns[c].focusedRow = min(column.focusedRow, column.windows.count - 2)
                 workspaces[w].columns.insert(Column(windows: [moved], width: column.width), at: c + 1)
                 if workspaces[w].focusedColumn > c || (workspaces[w].focusedColumn == c && focused == moved) { workspaces[w].focusedColumn += 1 }
             }

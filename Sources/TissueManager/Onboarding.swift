@@ -9,7 +9,7 @@ final class Tour {
 
     var page: Page {
         didSet {
-            UserDefaults.standard.set(page.rawValue, forKey: Tour.pageKey)
+            if !again { UserDefaults.standard.set(page.rawValue, forKey: Tour.pageKey) }
             onPage(page)
         }
     }
@@ -22,6 +22,9 @@ final class Tour {
     var canMove = AXIsProcessTrusted() { didSet { if canMove, !oldValue { onMoveAllowed() } } }
     var canCapture = CGPreflightScreenCaptureAccess()
     private(set) var learned: Set<Trick> = []
+
+    /// Seen before: looking again shouldn't make it start over at the next launch.
+    @ObservationIgnored private let again = Tour.isFinished
 
     private static let pageKey = "tourPage"
 

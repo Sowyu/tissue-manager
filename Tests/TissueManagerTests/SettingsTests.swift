@@ -55,3 +55,8 @@ private let area = CGRect(x: 12, y: 47, width: 1776, height: 1110)
     _ = r.feed(touches(3, 0.3), at: 0)
     #expect(r.feed(touches(3, 0.35), at: 0.05) == [.began(fingers: 3, axis: .vertical)])
 }
+
+@Test func oneBadSettingDoesNotCostTheOthers() {
+    let settings = Settings.decode(Data(#"{"gap": 20, "glide": "fast", "rules": 7}"#.utf8))
+    #expect(settings.gap == 20 && settings.glide == Settings().glide && settings.rules.isEmpty)
+}

@@ -88,9 +88,18 @@ struct Settings: Codable, Equatable {
     static func decode(_ data: Data) -> Settings {
         let defaults = Settings()
         guard let saved = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let base = try? JSONEncoder().encode(defaults), let all = try? JSONSerialization.jsonObject(with: base) as? [String: Any],
-              let merged = try? JSONSerialization.data(withJSONObject: all.merging(saved) { $1 }) else { return defaults }
-        return (try? JSONDecoder().decode(Settings.self, from: merged)) ?? defaults
+              let base = try? JSONEncoder().encode(defaults),
+              let all = try? JSONSerialization.jsonObject(with: base) as? [String: Any] else { return defaults }
+        func read(_ values: [String: Any]) -> Settings? {
+            (try? JSONSerialization.data(withJSONObject: values)).flatMap { try? JSONDecoder().decode(Settings.self, from: $0) }
+        }
+        if let settings = read(all.merging(saved) { $1 }) { return settings }
+        // Something in there doesn't fit. Leave that out and keep the rest.
+        let good = saved.reduce(into: all) { kept, value in
+            let tried = kept.merging([value.key: value.value]) { $1 }
+            if read(tried) != nil { kept = tried }
+        }
+        return read(good) ?? defaults
     }
 
     static func load() -> Settings { UserDefaults.standard.data(forKey: key).map(decode) ?? Settings() }

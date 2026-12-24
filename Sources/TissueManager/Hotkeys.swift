@@ -5,6 +5,7 @@ import Carbon
 enum Hotkeys {
     private static var actions: [UInt32: Command] = [:]
     private static var registered: [EventHotKeyRef] = []
+    private static var paused = false
     private static var onCommand: (Command) -> Void = { _ in }
 
     static func start(_ handler: @escaping (Command) -> Void) {
@@ -25,6 +26,7 @@ enum Hotkeys {
     static func register(_ settings: Settings) -> Set<String> {
         clear()
         var taken: Set<String> = []
+        guard !paused else { return taken }
         for (i, command) in (Command.views + Command.windows + Command.workspaces(settings.workspaceCount)).enumerated() {
             guard let shortcut = settings.shortcuts[command.id] else { continue }
             let id = UInt32(i + 1)
@@ -39,7 +41,17 @@ enum Hotkeys {
     }
 
     /// Lets go of every shortcut, so a new one can be typed without setting off an old one.
-    static func clear() {
+    static func pause() {
+        paused = true
+        clear()
+    }
+
+    static func resume(_ settings: Settings) -> Set<String> {
+        paused = false
+        return register(settings)
+    }
+
+    private static func clear() {
         registered.forEach { UnregisterEventHotKey($0) }
         registered = []
         actions = [:]

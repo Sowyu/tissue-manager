@@ -85,7 +85,9 @@ final class AppAX {
                     // Launchers and other pop-up panels sit above ordinary windows and look after themselves.
                     guard SkyLight.isOrdinaryLevel(id) else { continue }
                     elements[id] = window
-                    for event in AppAX.windowEvents { AXObserverAddNotification(observer!, window, event as CFString, context) }
+                    let watched = AppAX.windowEvents.map { AXObserverAddNotification(observer!, window, $0 as CFString, context) }
+                    // Closed while we were reading it; nobody would ever tell us.
+                    if watched.contains(.invalidUIElement) { elements[id] = nil; continue }
                 }
                 infos.append(info)
             }
